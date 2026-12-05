@@ -147,6 +147,13 @@ fi
 log "fetching ps5-opengl's pinned sources"
 (cd "$src" && python3 tools/fetch-sources.py >&2)
 
+# Mesa reads ARB programs with yy_scan_bytes(). Disable flex's terminal probe:
+# flex 2.7.9 otherwise declares fileno(), a macro in the PS5 stdio.h.
+lexer="$src/third_party/mesa-26.2.0/src/mesa/program/program_lexer.l"
+if ! grep -Fxq '%option never-interactive' "$lexer"; then
+    sed -i '1i%option never-interactive' "$lexer"
+fi
+
 # What `make sdk-gl46` runs, without its host-only compiler test
 # (tests/ps5/test_shader_cache.py, which calls clang-18 by that name): the
 # host build of opengnm-psbc (it also generates sources the PS5 build needs),
