@@ -502,6 +502,38 @@ inline std::vector<CatalogEntry> entries() {
             "",
         },
         {
+            "moss-image-sft-bf16-ssd",
+            "MOSS-Image SFT BF16 (SSD)",
+            "The full-precision SFT diffusion model with weights read from disk as needed. Starts at 512x512, "
+            "20 Euler steps and CFG 3. About 16.2 GB on disk with the encoder, tokenizer and VAE. Apache 2.0.",
+            {
+                // Uploading this public BF16 file as a Model already puts it here.
+                { "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/82920903fb96adfcc6f6f406c2a0287baf1846cd/"
+                  "diffusion_models/moss_image_sft_bf16.safetensors",
+                  "moss_image_sft_bf16.safetensors", 10164655808ull, 0 },
+                PS5SD_QWEN35_9B,
+                PS5SD_MOSS_TOKENIZER,
+                PS5SD_KLEIN_VAE,
+            },
+            "# name: MOSS-Image SFT BF16 (SSD)\n"
+            "# defaults: steps=20 cfg=3 width=512 height=512 sampler=euler\n"
+            "--diffusion-model\n"
+            "moss_image_sft_bf16.safetensors\n"
+            "--llm\n"
+            "text_encoders/Qwen3.5-9B-Q4_K_M.gguf\n"
+            "--tokenizer\n"
+            "tokenizers/qwen3.5-tokenizer.json\n"
+            "--vae\n"
+            "vae/flux2-vae.safetensors\n"
+            "--params-backend\n"
+            "diffusion=disk\n"
+            "--vae-tiling\n"
+            "--vae-tile-size\n"
+            "512\n",
+            false,
+            "",
+        },
+        {
             "anima-turbo",
             "Anima Turbo (Q8_0)",
             "Anime and illustration in 10 steps at CFG 1, about 36 s an image at 1024x1024. Reads Danbooru tags, "

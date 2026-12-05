@@ -277,18 +277,24 @@ under Generate says so before the run. Two LoRAs, 0.70 GB together, ran at 1024x
 ### MOSS-Image
 
 MOSS-Image (OpenMOSS, Apache 2.0) reads long prompts, tag lists and JSON layouts, and writes text into the
-picture well. The catalog has it twice, under **Get more**:
+picture well. Find these presets under **Get more**:
 
 - **MOSS-Image 4-step (Q4_0)** (featured): the SFT model with a 4-step distillation merged in
   ([mischiefaudio's GGUF](https://huggingface.co/mischiefaudio/MOSS-Image-SFT-4step-merged-GGUF)). 1024×1024
   in 4 steps at CFG 1, about 35 s an image.
 - **MOSS-Image SFT (Q4_K)**: the model as OpenMOSS made it, at CFG 3 with a negative prompt. Its light and
   colours are more natural. 20 steps take about 4 min 35 s; OpenMOSS uses 50.
+- **MOSS-Image SFT BF16 (SSD)**: full-precision diffusion weights read from disk as needed. Starts at
+  512×512, 20 Euler steps and CFG 3. Select your SSD as the drive for models in **Settings → Storage**,
+  then press **Download** in the catalog and **Use** in Models when the preset is ready. Generation
+  with this BF16 preset still needs a run on the console.
 
-Both use Qwen3.5 9B as the text encoder, its tokenizer (`--tokenizer`, a `.json` in
-`/data/PS5SD/models/tokenizers`) and the FLUX.2 VAE, which FLUX.2 Klein from the catalog has too. Each is
-9.4 GB, of which the two share 6 GB. Sizes are multiples of 16. MOSS-Image LoRAs (on Civitai as base model
-"MOSS Image") work with both.
+The presets share about 6 GB of files: Qwen3.5 9B Q4_K_M, its tokenizer, and the FLUX.2 VAE that FLUX.2
+Klein uses too. The two quantized presets take 9.4 GB each with those files, and the BF16 preset takes
+16.2 GB. Downloads reuse components at their catalog paths. If you have the catalog BF16 file already,
+upload `moss_image_sft_bf16.safetensors` as a **Model**, or put it in the root of the models folder on
+the selected drive. The catalog then supplies the missing components and writes the preset.
+Image sizes are multiples of 16. Use the "MOSS Image" base model when looking for its LoRAs on Civitai.
 
 ### Anima
 

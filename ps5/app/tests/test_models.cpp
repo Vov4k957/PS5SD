@@ -11,6 +11,7 @@
 #include <map>
 #include <string>
 
+#include "download_core.hpp"
 #include "json.hpp"
 
 namespace fs = std::filesystem;
@@ -608,6 +609,41 @@ int main() {
               "SSD generation defaults are visible through the model API");
         check(rows.at("mixed")["params_backend"] == "te=cpu,diffusion=disk", "combined weight placement in order");
         check(rows.at("old.gguf")["params_backend"] == "", "plain checkpoints leave placement to the server");
+    }
+
+    // The catalog's BF16 recipe can reuse a web-uploaded file and the Q4 preset's companions.
+    {
+        const auto & moss = *ps5sd::find_catalog("moss-image-sft-bf16-ssd");
+        const auto & quant = *ps5sd::find_catalog("moss-image-sft");
+        const fs::path drive = root / "moss-ssd" / "models", configs = root / "moss-presets";
+        const auto add_file = [&](const ps5sd::CatalogFile & f) {
+            const auto path = drive / f.dest;
+            write(path, "");
+            fs::resize_file(path, f.bytes);  // sparse
+        };
+        check(moss.files.size() == 4 && std::string(moss.files.front().dest) == "moss_image_sft_bf16.safetensors",
+              "MOSS accepts the catalog BF16 file in the upload folder");
+        add_file(moss.files.front());
+        check(!ps5sd::catalog_files_present(moss, drive.u8string()), "MOSS needs its encoder, tokenizer and VAE");
+        for (size_t i = 1; i < quant.files.size(); ++i) add_file(quant.files[i]);
+        check(ps5sd::catalog_files_present(moss, drive.u8string()), "MOSS BF16 reuses all three Q4 companions");
+        write(configs / (std::string(moss.id) + ".txt"), moss.preset);
+        ps5sd::ModelLibrary ssd{ drive.u8string(), configs.u8string() };
+        ps5sd::ModelEntry entry;
+        std::string why;
+        check(ssd.find(moss.id, entry, why), "MOSS BF16 catalog preset loads from the models drive");
+        const std::vector<std::string> expected = {
+            "--diffusion-model", (drive / moss.files[0].dest).u8string(),
+            "--llm", (drive / moss.files[1].dest).u8string(),
+            "--tokenizer", (drive / moss.files[2].dest).u8string(),
+            "--vae", (drive / moss.files[3].dest).u8string(),
+            "--params-backend", "diffusion=disk", "--vae-tiling", "--vae-tile-size", "512",
+        };
+        check(entry.args == expected, "MOSS BF16 uses matching companions and disk placement at its source precision");
+        const auto defaults = ps5sd::preset_settings(entry.defaults);
+        check(defaults.width == 512 && defaults.height == 512 && defaults.steps == 20 &&
+                  defaults.cfg == 3 && defaults.sampler == "euler" && defaults.scheduler.empty(),
+              "MOSS BF16 starts at 512, Euler, CFG 3 and the model's own scheduler");
     }
 
     // The ControlNet a preset loads: its file name in the JSON, "" without one.

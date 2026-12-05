@@ -40,13 +40,16 @@
     var row = el('div', big ? 'mrow feat' : 'mrow mwrap');
     var main = el('div', 'mmain');
     main.appendChild(el('div', 'mname', e.name || e.id));
-    var files = e.files || [], dests = [];
-    for (var i = 0; i < files.length; i++) if (files[i].dest) dests.push(files[i].dest);
+    var files = e.files || [], dests = [], remaining = 0;
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].dest) dests.push(files[i].dest);
+      if (!files[i].installed) remaining += Number(files[i].bytes) || 0;
+    }
     addTags(main, tagsOf(e.name, dests, false, false));
     if (e.description) main.appendChild(el('div', 'mmeta desc', e.description));
     if (e.good_for) main.appendChild(el('div', 'mmeta good', 'Good for: ' + e.good_for));
     var size = el('div', 'mmeta', bytes(e.bytes) + (files.length > 1 ? ' · ' + files.length + ' files' : ''));
-    if (!e.installed && fits(e.bytes) === false) {
+    if (!e.installed && fits(remaining) === false) {
       size.appendChild(el('span', 'lowspace', ' · Needs more space than ' + freeWhere() + ' has free (' + bytes(storFree()) + ').'));
     }
     main.appendChild(size);
@@ -95,27 +98,26 @@
     }
   }
 
-  // One download per file of the entry, queued in order.
+  // The server queues missing files or writes the preset immediately if they are all there.
   function installEntry(e) {
     var r = catRows[e.id];
-    var files = e.files || [];
-    if (!files.length) { toast('This entry lists no files.'); return; }
+    if (!(e.files || []).length) { toast('This entry lists no files.'); return; }
     r.starting = true;
     updateCatalog();
-    var i = 0;
-    (function next() {
-      if (i >= files.length) { toast('Downloading ' + (e.name || e.id) + ' (see Downloads).'); dlSchedule(0); return; }
-      var f = files[i++];
-      var body = { url: f.url, catalog: e.id };
-      if (f.dest) body.dest = f.dest;
-      req('POST', APP + '/downloads', body, function (code, data) {
-        if (code === 202 || code === 200 || code === 409) { next(); return; }
+    req('POST', APP + '/downloads', { catalog: e.id }, function (code, data) {
+      r.starting = false;
+      if (code === 200) {
+        toast((e.name || e.id) + ' is ready in Models.');
+        loadModels(null);
+        loadCatalog();
+      } else if (code === 202) {
+        toast('Downloading ' + (e.name || e.id) + ' (see Downloads).');
+      } else {
         if (absent(code)) { st.dl = false; drawPanels(); }
         toast(errText(code, data, 'Could not start the download'), 6000);
-        r.starting = false;
-        updateCatalog();
-        dlSchedule(0);
-      }, 15000);
-    })();
+      }
+      updateCatalog();
+      dlSchedule(0);
+    }, 15000);
   }
 
