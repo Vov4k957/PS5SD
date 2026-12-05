@@ -30,6 +30,7 @@ add_test(NAME gen_args COMMAND test_gen_args)
 
 add_executable(test_models test_models.cpp ../models.cpp ../net_family.cpp ../lora_info.cpp ../download_core.cpp)
 target_include_directories(test_models PRIVATE .. "${SD_DIR}/thirdparty")
+target_compile_definitions(test_models PRIVATE PS5SD_PRESETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../presets")
 add_test(NAME models COMMAND test_models)
 
 # A LoRA's info file and preview, the lookup on Civitai and Hugging Face (against fakes), HTML to text, SHA-256.

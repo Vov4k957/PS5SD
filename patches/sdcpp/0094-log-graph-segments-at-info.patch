@@ -1,0 +1,21 @@
+Subject: [PATCH] runner: report graph segmentation in the normal log
+
+Log changes in the segment count once per plan, at the default log level.
+This lets a console owner distinguish a segmented run from the weight
+placement requested in the preset. Per-segment execution stays at debug.
+
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index 98972b3..059a0af 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -571,8 +571,8 @@ namespace sd {
+         const auto& plan            = segmented ? cached_plan : monolithic_plan;
+         const bool segments_changed = plan.segments.size() != session_.logged_segment_count_;
+         if (segments_changed && (segmented || session_.logged_segment_count_ > 1)) {
+-            LOG_VERBOSE("%s using %zu segment%s", task_.description.c_str(),
+-                        plan.segments.size(), plan.segments.size() == 1 ? "" : "s");
++            LOG_INFO("%s using %zu segment%s", task_.description.c_str(),
++                     plan.segments.size(), plan.segments.size() == 1 ? "" : "s");
+         }
+         SegmentGraphBindings bindings(session_.cut_cache_, plan, graph);
+         SegmentWeightPipeline weights(manager, session_.backend_, session_.owner_id(),

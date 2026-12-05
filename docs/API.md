@@ -339,6 +339,9 @@ apart, and still silent) or `no ELF loader`. Without it those
 - `missing` lists the entry's files that are not on the console. An entry with missing files cannot be
   loaded.
 - `control_net` is the file name of the preset's `--control-net` (see [MODELS.md](MODELS.md#controlnet)), or `""`.
+- `params_backend` gives the weight placement requested in the preset, for example `diffusion=disk`.
+  Repeated assignments are joined with commas in order. An empty string means the preset leaves placement
+  to the server. Global arguments and runtime memory use are separate from this field.
 - `family` is the network the entry runs, read from the tensor names and shapes of its diffusion model
   (not from its name or metadata): `FLUX.1`, `FLUX.2 Klein 4B`, `FLUX.2 Klein 9B`, `FLUX.2 Dev`, `FLUX.3 Klein`,
   `SDXL`, `SD 2.1`, `SD 1.5`, `SD 3`, `Wan 1.3B`, `Wan 5B`, `Wan 14B`, `Z-Image`, `MOSS-Image`, `Krea 2`, `Anima` (since 1.10.0); `FLUX`, `FLUX.2` or `Wan` when only the

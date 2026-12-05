@@ -1,0 +1,13 @@
+# name: FLUX.2 Klein 9B BF16 (SSD, 512)
+# defaults: width=512 height=512 steps=4 cfg=1 sampler=euler scheduler=flux2
+--diffusion-model
+diffusion_models/flux-2-klein-9b.safetensors
+--llm
+text_encoders/Qwen3-8B-Q3_K_M.gguf
+--vae
+vae/flux2-vae.safetensors
+--params-backend
+diffusion=disk
+--vae-tiling
+--vae-tile-size
+512

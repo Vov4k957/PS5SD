@@ -824,10 +824,28 @@ reference picture and FLUX.2 Klein takes no pose from a skeleton:
 Measured on the console (2026-11-19, Klein 4B, two pictures of 768 px, 4 steps): the goblin took the
 knight's pose, one arm raised and the legs apart, and the castle stayed; 51 s.
 
+## FLUX.2 Klein 9B from SSD at 512×512
+
+The [SSD preset for the distilled BF16 model](../presets/flux2-klein-9b-bf16-ssd.txt) uses
+four Euler steps, CFG 1 and the `flux2` schedule. Upload it under **Models → Get more → Upload → Preset**
+and press **Use**. The three paths in the file are relative to the selected models folder.
+If you uploaded weights into the top of that folder, edit their paths in the preset before uploading it.
+It uses the original `flux-2-klein-9b.safetensors`, the Qwen3-8B Q3_K_M text encoder and the FLUX.2 VAE.
+
+`--params-backend diffusion=disk` lets the engine read diffusion weights from the model file as the GPU needs them.
+Weights can stay cached between steps while there is room. Each segment still needs enough memory for
+its active weights and working buffers. The preset keeps the BF16 weight file and leaves
+intermediate tensors under the engine's memory management. A complete BF16 run on the PS5 still needs
+to be measured.
+
+For comparison, use the same prompt, seed, encoder, VAE and sampling settings with a quantized diffusion
+model. In this fork, `/data/PS5SD/app.log` reports `using N segments` at the default log level when
+the engine switches to a segmented graph. This is the chosen plan. A finished image confirms the run.
+
 ## How big a model can be
 
-The console gives the title about 11.4 GiB of GPU memory. The model, its text encoders and the VAE
-must fit together, plus the working memory for one image.
+The console gives the title about 11.4 GiB of GPU memory. Resident weights and the working memory
+for the current operation share that pool. With disk-backed weights the model files can be larger.
 
 | Model | Files | Fits |
 |---|---|---|

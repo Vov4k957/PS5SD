@@ -9223,6 +9223,11 @@
             "type": "string",
             "description": "The file name of the preset's `--control-net`, or `\"\"`."
           },
+          "params_backend": {
+            "type": "string",
+            "description": "Weight placement requested by this preset's --params-backend arguments, in order, or an empty string. Global server arguments and runtime allocations are outside this field.",
+            "examples": ["diffusion=disk", "te=disk,vae=cpu", ""]
+          },
           "family": {
             "type": "string",
             "description": "The network the entry runs, read from its tensor names, e.g. `FLUX.2 Klein 9B`, `SDXL`, `SD 1.5`, `Z-Image`; `\"\"` when nothing can be told."

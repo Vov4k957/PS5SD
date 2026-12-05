@@ -160,7 +160,7 @@ PresetSettings preset_settings(const std::vector<std::pair<std::string, std::str
 
 // The library as JSON for GET /ps5sd/v1/app/models: {"active", "loaded",
 // "switching", "standby", "load_error", "models": [{"id", "name", "kind",
-// "bytes", "files", "missing", "base", "control_net", "family", "model_file",
+// "bytes", "files", "missing", "base", "control_net", "params_backend", "family", "model_file",
 // "part", "format", "prompt", "negative", "defaults": {...}}]}. prompt, negative: the prompt
 // starters ("# prompt:", "# negative:"), or "". control_net: the file name of the preset's
 // --control-net, or "". part: what a single file is when it is only a part of a

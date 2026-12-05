@@ -106,6 +106,18 @@ std::string control_net_name(const ModelEntry & e) {
     return {};
 }
 
+// sd-server joins repeated --params-backend values with commas in argument order.
+std::string preset_params_backend(const ModelEntry & e) {
+    std::string placement;
+    for (size_t i = 0; i + 1 < e.args.size(); ++i) {
+        if (e.args[i] == "--params-backend") {
+            if (!placement.empty()) placement += ',';
+            placement += e.args[++i];
+        }
+    }
+    return placement;
+}
+
 ModelEntry file_entry(const std::string & id, const std::string & path) {
     ModelEntry e;
     e.id   = id;
@@ -901,6 +913,7 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "missing", e.missing },
                          { "base", e.base },
                          { "control_net", control_net_name(e) },
+                         { "params_backend", preset_params_backend(e) },
                          { "family", model_family(e) },
                          { "model_file", model_file(e) },
                          { "part", e.kind == "file" && !e.files.empty() ? net_part(e.files[0]) : "" },

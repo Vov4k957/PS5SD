@@ -578,6 +578,38 @@ int main() {
         check(ps5sd::checkpoint_id(l3, "plain-fast") == "plain-fast", "a saved preset can still be asked for by name");
     }
 
+    // Load the shipped SSD preset against a model folder on a different drive.
+    {
+        const std::string id = "flux2-klein-9b-bf16-ssd";
+        const fs::path drive = root / "usb" / "models", configs = root / "ssd-presets";
+        fs::create_directories(configs);
+        fs::copy_file(fs::path(PS5SD_PRESETS_DIR) / (id + ".txt"), configs / (id + ".txt"));
+        write(drive / "diffusion_models/flux-2-klein-9b.safetensors", "x");
+        write(drive / "vae/flux2-vae.safetensors", "x");
+        ps5sd::ModelLibrary ssd{ drive.u8string(), configs.u8string() };
+        ps5sd::ModelEntry entry;
+        std::string why;
+        check(!ssd.find(id, entry, why) && why.find("Qwen3-8B-Q3_K_M.gguf") != std::string::npos,
+              "SSD preset identifies the missing encoder");
+        write(drive / "text_encoders/Qwen3-8B-Q3_K_M.gguf", "x");
+        check(ssd.find(id, entry, why) && entry.files.size() == 3, "SSD preset resolves all three model paths");
+        check(std::find(entry.args.begin(), entry.args.end(), "--type") == entry.args.end() &&
+                  std::find(entry.args.begin(), entry.args.end(), "--eager-load") == entry.args.end(),
+              "SSD preset keeps source precision and lazy loading");
+        write(configs / "mixed.txt", "-m\nold.gguf\n--params-backend\nte=cpu\n--params-backend\ndiffusion=disk\n");
+        write(drive / "old.gguf", "x");
+        std::map<std::string, nlohmann::json> rows;
+        const auto result = nlohmann::json::parse(ps5sd::models_json(ssd, id, id, false));
+        for (const auto & m : result["models"]) rows[m["id"].get<std::string>()] = m;
+        const auto & profile = rows.at(id);
+        check(profile["params_backend"] == "diffusion=disk", "SSD preset streams the diffusion model");
+        check(profile["defaults"] == nlohmann::json{{"width", "512"}, {"height", "512"}, {"steps", "4"},
+                                                    {"cfg", "1"}, {"sampler", "euler"}, {"scheduler", "flux2"}},
+              "SSD generation defaults are visible through the model API");
+        check(rows.at("mixed")["params_backend"] == "te=cpu,diffusion=disk", "combined weight placement in order");
+        check(rows.at("old.gguf")["params_backend"] == "", "plain checkpoints leave placement to the server");
+    }
+
     // The ControlNet a preset loads: its file name in the JSON, "" without one.
     {
         const fs::path m4 = root / "m4", p4 = root / "p4";
