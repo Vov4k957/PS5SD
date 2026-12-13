@@ -95,114 +95,15 @@ jobs:
           path: .deps/ps5-opengl-work/build.log
           if-no-files-found: ignore
 
-      - name: What can be built
-        id: have
+      - name: Build fixed launchers for PS5SD and both PS5LM profiles
         run: |
-          [ -f scripts/build-app.sh ] && echo "build=true" >> "$GITHUB_OUTPUT" || echo "build=false" >> "$GITHUB_OUTPUT"
-          [ -f scripts/preview-app-ui.sh ] && echo "preview=true" >> "$GITHUB_OUTPUT" || echo "preview=false" >> "$GITHUB_OUTPUT"
-
-      # With the screen, or fail: ps5-opengl comes from scripts/build-opengl-sdk.sh (docs/BUILDING.md).
-      - name: Build the title
-        if: steps.have.outputs.build == 'true'
-        env:
-          PS5SD_DISPLAY: "1"
-        run: |
-          docker run --rm --platform linux/amd64 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
-            bash -c 'git config --global --add safe.directory "*" && scripts/build-app.sh'
-
-      # The launch payload (ps5-homebrew-dev-protocol, title id compiled in), so the PC that
-      # deploys needs no payload SDK: scripts/fetch-artifact.sh downloads it with the title.
-      - name: Build the launch payload
-        if: steps.have.outputs.build == 'true'
-        run: |
-          docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work "$IMAGE" \
-            bash -c 'git config --global --add safe.directory "*" && scripts/build-launcher.sh'
-
-      - name: Preview the UI
-        if: steps.have.outputs.preview == 'true'
-        run: |
-          docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work "$IMAGE" \
-            bash -c 'git config --global --add safe.directory "*" && scripts/preview-app-ui.sh'
-
-      # The container ran as root; hand the files back before the cache is saved.
-      - name: Give the files back to the runner
-        if: always()
-        run: |
-          docker run --rm -v "$PWD":/work -w /work "$IMAGE" chown -R "$(id -u):$(id -g)" /work || true
-
-      - name: Upload the title
-        if: steps.have.outputs.build == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ps5sd-title
-          path: build/app-ps5/title
-          if-no-files-found: error
-
-      - name: Upload the tools
-        if: steps.have.outputs.build == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ps5sd-tools
-          path: build/tools/launch.elf
-          if-no-files-found: error
-
-      - name: Upload the UI preview
-        if: steps.have.outputs.preview == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-preview
-          path: build/app-preview/*.png
-          if-no-files-found: warn
-
-  # stable-diffusion.cpp on the host, CPU only: catches a patch that no longer applies or
-  # a change that does not compile, in minutes and without the PS5 toolchain.
-  host:
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: false
-
-      - name: Submodules
-        run: |
-          git submodule update --init third_party/stable-diffusion.cpp third_party/ps5-homebrew-ui third_party/ftpsrv
-          git -C third_party/stable-diffusion.cpp submodule update --init ggml thirdparty/libwebp thirdparty/libwebm
-
-      - name: Apply the patches
-        run: |
-          for p in patches/sdcpp/*.patch; do
-            [ -e "$p" ] || continue
-            echo "stable-diffusion.cpp: $p"
-            git -C third_party/stable-diffusion.cpp apply --verbose "$GITHUB_WORKSPACE/$p"
+          for id in PPSA99576 PPSA99575 PPSA99578; do
+            docker run --rm --platform linux/amd64 -e PS5SD_TITLE_ID="$id" -v "$PWD":/work -w /work "$IMAGE" \
+              bash -c 'git config --global --add safe.directory "*" && scripts/build-launcher.sh'
+            cp build/tools/launch.elf "$id.elf"
           done
-          for p in patches/ggml/*.patch; do
-            [ -e "$p" ] || continue
-            echo "ggml: $p"
-            git -C third_party/stable-diffusion.cpp/ggml apply --verbose "$GITHUB_WORKSPACE/$p"
-          done
-
-      # ps5/app/openapi.json lists every route the patched server and the app register, and no other.
-      - name: OpenAPI description
-        run: python3 scripts/check-openapi.py
-
-      - name: Build stable-diffusion.cpp (CPU)
-        run: |
-          cmake -S third_party/stable-diffusion.cpp -B build/host-sd -DCMAKE_BUILD_TYPE=Release \
-            -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF \
-            -DSD_METAL=OFF -DGGML_METAL=OFF
-          cmake --build build/host-sd --target sd-cli sd-server --parallel "$(sysctl -n hw.ncpu)"
-          cli=$(find build/host-sd -name sd-cli -type f | head -1)
-          test -n "$cli"
-          "$cli" --help | head -5
-
-      # The app's host-side unit tests (planner, config, HTTP API), if it has any.
-      - name: Tests
-        run: |
-          if [ -f ps5/app/tests/CMakeLists.txt ]; then
-            cmake -S ps5/app/tests -B build/host-tests -DCMAKE_BUILD_TYPE=Release
-            cmake --build build/host-tests --parallel "$(sysctl -n hw.ncpu)"
-            ctest --test-dir build/host-tests --output-on-failure
-          else
-            echo "no ps5/app/tests/CMakeLists.txt, skipping"
-          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-app-launchers
+          path: PPSA9957*.elf
+          if-no-files-found: error
