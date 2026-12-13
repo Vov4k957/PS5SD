@@ -35,6 +35,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+void ps5sd_apr_test(const char * path);
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1142,6 +1144,7 @@ void run_server() {
         ~NotBusy() { g_worker_busy = false; }
     } not_busy;
     log_devices();
+    ps5sd_apr_test(std::getenv("PS5SD_APR_TEST"));
     if (const char * v = std::getenv("PS5SD_READTEST"); v != nullptr && *v != '\0') {
         read_tests(v);
     }
