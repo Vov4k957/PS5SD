@@ -9,6 +9,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <atomic>
+#include <string>
+#include <mutex>
 #include <new>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -203,39 +205,147 @@ void ps5sd_apr_test(const char * path) {
     std::printf("ps5sd: APRTEST verified %u MiB, byte comparison OK\n",(unsigned)(32*count));
 }
 
-// One window per loader worker. Only the aligned direct-memory buffer is
+// Two windows per loader worker when prefetch is enabled. Only the aligned direct-memory buffer is
 // exposed to APR. Tensor offsets and destinations can have arbitrary alignment.
 namespace {
 std::atomic<bool> apr_wait_failed{false};
+// Only immutable /app0 content is eligible. Keep a bounded LRU of aligned blocks
+// across loader instances, opt-in on machines with enough headroom.
+struct Retained {
+    struct Entry {
+        std::string path;
+        uint64_t start = 0, bytes = 0, age = 0;
+        uint8_t* data = nullptr;
+    };
+    Entry slots[16];
+    std::mutex mutex;
+    uint64_t clock = 0;
+    ~Retained() { for (auto& e : slots) std::free(e.data); }
+
+    bool access(unsigned limit, const std::string& path, uint64_t start, uint64_t bytes,
+                uint8_t* data, bool save) {
+        if (!limit || !bytes) return false;
+        std::lock_guard<std::mutex> guard(mutex);
+        auto* oldest = &slots[0];
+        for (unsigned i = 0; i < limit; ++i) {
+            auto& e = slots[i];
+            if (e.data && e.start == start && e.bytes == bytes && e.path == path) {
+                if (!save) std::memcpy(data, e.data, bytes);
+                e.age = ++clock;
+                return true;
+            }
+            if (e.age < oldest->age) oldest = &e;
+        }
+        if (!save) return false;
+        if (!oldest->data) oldest->data = static_cast<uint8_t*>(std::malloc(Reader::block));
+        if (!oldest->data) return false;
+        oldest->path = path;
+        oldest->start = start;
+        oldest->bytes = bytes;
+        std::memcpy(oldest->data, data, bytes);
+        oldest->age = ++clock;
+        return true;
+    }
+};
+Retained retained;
+
 struct WeightWindow {
+    std::string path;
+    unsigned limit = 0, cached = 0;
+    bool ready = false;
     Reader reader;
     uint64_t size = 0, start = 0, valid = 0, transferred = 0, delivered = 0;
     bool disabled = false;
     static constexpr uint64_t page = 16384;
-    bool fill(int fd, uint64_t off) {
-        start = off - off % page;
-        valid = std::min<uint64_t>(Reader::block, size - start);
-        valid -= valid % page;
-        if (!valid) return false;
-        ps5_ampr_cb cb{};
+    // At most one command is in flight. Its command storage and destination
+    // stay live until wait succeeds, even on a seek or an early loader exit.
+    Reader::dmem_block spare;
+    ps5_ampr_cb cb{};
+    uint32_t job = 0;
+    uint64_t pending_start = 0, pending_len = 0;
+    unsigned submitted = 0, hits = 0;
+    bool pending = false, uncertain = false, prefetch = false;
+
+    bool submit(uint64_t at, uint8_t* dst) {
+        if (pending || uncertain || at >= size) return false;
+        pending_start = at;
+        pending_len = std::min<uint64_t>(Reader::block, size - at);
+        pending_len -= pending_len % page;
+        if (!pending_len) return false;
         Reader::init_cb(cb, reader.cmd.va, Reader::CMD_SLOT_BYTES);
-        if (!Reader::add_read_cmds(cb, reader.id, reader.data.va, valid, start)) return false;
-        uint32_t job = 0;
-        int rc = sceKernelAprSubmitCommandBufferAndGetId(&cb, 1, &job);
-        if (!rc) {
-            rc = sceKernelAprWaitCommandBuffer(job);
-            if (rc) {
-                // Completion is uncertain. Never recycle a possible DMA target.
-                apr_wait_failed.store(true);
-                reader.cmd = {};
-                reader.data = {};
-            }
-        }
+        if (!Reader::add_read_cmds(cb, reader.id, dst, pending_len, at)) return false;
+        const int rc = sceKernelAprSubmitCommandBufferAndGetId(&cb, 1, &job);
         if (rc) {
-            std::printf("ps5sd: APRLOAD command rc=%#x\n", (unsigned)rc);
+            std::printf("ps5sd: APRLOAD submit rc=%#x\n", (unsigned)rc);
             return false;
         }
-        if (!transferred) {
+        pending = true;
+        return true;
+    }
+
+    bool finish() {
+        if (!pending) return !uncertain;
+        const int rc = sceKernelAprWaitCommandBuffer(job);
+        pending = false;
+        if (rc) {
+            uncertain = true;
+            apr_wait_failed.store(true);
+            std::printf("ps5sd: APRLOAD wait rc=%#x, retaining DMA buffers until exit\n", (unsigned)rc);
+            return false;
+        }
+        transferred += pending_len;
+        return true;
+    }
+
+    void lookahead(uint64_t end) {
+        if (!prefetch || pending || ready || end - start < valid / 2) return;
+        const uint64_t next = start + valid;
+        if (size - next < page) return;
+        const uint64_t len = std::min<uint64_t>(Reader::block, size - next);
+        if (retained.access(limit, path, next, len - len % page, spare.va, false)) {
+            pending_start = next;
+            pending_len = len - len % page;
+            ready = true;
+            return;
+        }
+        if (submit(next, spare.va)) {
+            ++submitted;
+        } else {
+            prefetch = false;
+            std::printf("ps5sd: APRLOAD prefetch unavailable, using synchronous APR\n");
+        }
+    }
+
+    bool fill(int fd, uint64_t off) {
+        if (pending || ready) {
+            const bool from_cache = ready;
+            ready = false;
+            if (!finish()) return false;
+            if (off >= pending_start && off - pending_start < pending_len) {
+                std::swap(reader.data, spare);
+                start = pending_start;
+                valid = pending_len;
+                if (from_cache) ++cached;
+                else {
+                    ++hits;
+                    retained.access(limit, path, start, valid, reader.data.va, true);
+                }
+                return true;
+            }
+        }
+        const bool first = transferred == 0;
+        const uint64_t at = off - off % page;
+        const uint64_t len = std::min<uint64_t>(Reader::block, size - at);
+        if (!first && retained.access(limit, path, at, len - len % page, reader.data.va, false)) {
+            start = at;
+            valid = len - len % page;
+            ++cached;
+            return true;
+        }
+        if (!submit(at, reader.data.va) || !finish()) return false;
+        start = pending_start;
+        valid = pending_len;
+        if (first) {
             // The command has finished. Reuse its spare space for a reference read.
             auto *reference = reader.cmd.va + Reader::CMD_SLOT_BYTES;
             if (::pread(fd, reference, page, (off_t)start) != (ssize_t)page ||
@@ -245,7 +355,7 @@ struct WeightWindow {
             }
             std::printf("ps5sd: APRLOAD first page OK\n");
         }
-        transferred += valid;
+        retained.access(limit, path, start, valid, reader.data.va, true);
         return true;
     }
 };
@@ -270,7 +380,13 @@ extern "C" void* ps5sd_weights_open(const char* path, int fd) {
         delete w;
         return nullptr;
     }
-    std::printf("ps5sd: APRLOAD open %s\n", path);
+    w->path = path;
+    const char* cache = std::getenv("PS5SD_APR_CACHE_MIB");
+    if (cache) w->limit = (unsigned)std::clamp(std::atoi(cache) / 8, 0, 16);
+    const char* opt = std::getenv("PS5SD_APR_PREFETCH");
+    if ((!opt || std::strcmp(opt, "0")) && w->size > Reader::block)
+        w->prefetch = w->spare.alloc(Reader::block, 0, 0xf3);
+    std::printf("ps5sd: APRLOAD open %s prefetch=%d\n", path, (int)w->prefetch);
     return w;
 }
 
@@ -299,6 +415,7 @@ extern "C" bool ps5sd_weights_read(void* handle, int fd, char* dst, size_t n, ui
         }
         const size_t pos = (size_t)(off - w->start);
         const size_t take = std::min<size_t>(n, w->valid - pos);
+        w->lookahead(off + take);
         std::memcpy(dst, w->reader.data.va + pos, take);
         w->delivered += take;
         n -= take;
@@ -311,6 +428,9 @@ extern "C" bool ps5sd_weights_read(void* handle, int fd, char* dst, size_t n, ui
 extern "C" void ps5sd_weights_close(void* handle) {
     auto* w = static_cast<WeightWindow*>(handle);
     if (!w) return;
+    if (!w->finish()) return; // quarantine the entire outstanding command and its memory
+    w->spare.release();
+    std::printf("ps5sd: APRLOAD prefetch hits=%u submitted=%u cache_hits=%u\n", w->hits, w->submitted, w->cached);
     std::printf("ps5sd: APRLOAD fetched %.2f MiB, copied %.2f MiB%s\n",
                 w->transferred / 1048576., w->delivered / 1048576., w->disabled ? " (fallback)" : "");
     delete w;

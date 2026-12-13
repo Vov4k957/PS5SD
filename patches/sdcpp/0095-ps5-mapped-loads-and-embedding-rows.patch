@@ -1,0 +1,211 @@
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index 553f7bb..1048a02 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -3,6 +3,12 @@
+ 
+ #include <algorithm>
+ #include <array>
++#if defined(__PROSPERO__)
++#include <cstdlib>
++#include <cerrno>
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ #include <cinttypes>
+ #include <cmath>
+ #include <fstream>
+@@ -111,6 +117,10 @@ namespace LLM {
+     using DeepStackImageEmbeds = std::vector<ImageEmbeds>;
+ 
+     struct LLMConfig {
++#if defined(__PROSPERO__)
++        std::string rows_path;
++        uint64_t rows_offset = 0;
++#endif
+         LLMArch arch                    = LLMArch::QWEN2_5_VL;
+         int64_t num_layers              = 28;
+         int64_t hidden_size             = 3584;
+@@ -372,6 +382,15 @@ namespace LLM {
+                 if (ends_with(name, "embed_tokens.weight") && tensor_storage.n_dims == 2) {
+                     config.hidden_size = tensor_storage.ne[0];
+                     config.vocab_size  = tensor_storage.ne[1];
++#if defined(__PROSPERO__)
++                    const char* opt = std::getenv("PS5SD_STREAM_EMBED");
++                    if (opt && std::atoi(opt) == 1 && arch == LLMArch::QWEN3 &&
++                        config.hidden_size == 4096 && config.vocab_size > 100000 &&
++                        tensor_storage.type == GGML_TYPE_Q8_0 && !tensor_storage.ps5_rows_path.empty()) {
++                        config.rows_path = tensor_storage.ps5_rows_path;
++                        config.rows_offset = tensor_storage.offset;
++                    }
++#endif
+                 }
+                 if (ends_with(name, "layers.0.mlp.gate_proj.weight")) {
+                     config.intermediate_size = tensor_storage.ne[1];
+@@ -2028,6 +2047,9 @@ namespace LLM {
+     public:
+         TextModel(const LLMConfig& config, const std::string& graph_cut_prefix = "llm.text")
+             : num_layers(config.num_layers), config(config), graph_cut_prefix(graph_cut_prefix) {
++#if defined(__PROSPERO__)
++            if (config.rows_path.empty())
++#endif
+             blocks["embed_tokens"] = std::shared_ptr<GGMLBlock>(new Embedding(config.vocab_size, config.hidden_size));
+             for (int i = 0; i < num_layers; i++) {
+                 blocks["layers." + std::to_string(i)] = std::shared_ptr<GGMLBlock>(new TransformerBlock(config, i));
+@@ -2039,6 +2061,9 @@ namespace LLM {
+ 
+         ggml_tensor* embed(GGMLRunnerContext* ctx,
+                            ggml_tensor* input_ids) {
++#if defined(__PROSPERO__)
++            if (!config.rows_path.empty()) return input_ids; // compact lookup already built
++#endif
+             auto embed_tokens = std::dynamic_pointer_cast<Embedding>(blocks["embed_tokens"]);
+             auto x            = embed_tokens->forward(ctx, input_ids);
+             return x;
+@@ -2488,6 +2513,50 @@ namespace LLM {
+             return hidden_states;
+         }
+ 
++#if defined(__PROSPERO__)
++        std::vector<uint8_t> compact_table;
++        std::vector<int32_t> compact_ids;
++#endif
++        ggml_tensor* token_input(const sd::Tensor<int32_t>& tokens) {
++#if defined(__PROSPERO__)
++            if (!config.rows_path.empty()) {
++                auto* ids = make_input(tokens);
++                const int64_t count = ggml_nelements(ids);
++                if (count < 1 || count > 1048576) throw std::runtime_error("invalid token count");
++                const size_t stride = ggml_row_size(GGML_TYPE_Q8_0, config.hidden_size);
++                compact_ids.resize(count);
++                std::map<int32_t, int32_t> slots;
++                for (int64_t i = 0; i < count; ++i) {
++                    const int32_t id = tokens.data()[i];
++                    if (id < 0 || id >= config.vocab_size) throw std::runtime_error("invalid token id");
++                    compact_ids[i] = slots.emplace(id, (int32_t)slots.size()).first->second;
++                }
++                compact_table.resize(stride * slots.size());
++                struct File {
++                    int fd;
++                    ~File() { if (fd >= 0) ::close(fd); }
++                } file{::open(config.rows_path.c_str(), O_RDONLY)};
++                if (file.fd < 0) throw std::runtime_error("cannot open token table");
++                for (auto pair : slots) {
++                    const uint64_t off = config.rows_offset + stride * (uint64_t)pair.first;
++                    for (size_t n = 0; n < stride;) {
++                        const auto got = ::pread(file.fd, compact_table.data() + stride * pair.second + n,
++                                                 stride - n, (off_t)(off + n));
++                        if (got < 0 && errno == EINTR) continue;
++                        if (got <= 0) throw std::runtime_error("short token row");
++                        n += got;
++                    }
++                }
++                auto* rows = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_Q8_0, config.hidden_size, slots.size());
++                set_backend_tensor_data(rows, compact_table.data());
++                set_backend_tensor_data(ids, compact_ids.data());
++                LOG_INFO("APRLOAD token rows %zu of %d", slots.size(), (int)config.vocab_size);
++                return ggml_get_rows(compute_ctx, rows, ids);
++            }
++#endif
++            return make_input(tokens);
++        }
++
+         ggml_cgraph* build_graph(const sd::Tensor<int32_t>& input_ids_tensor,
+                                  const sd::Tensor<float>& attention_mask_tensor,
+                                  const ImageEmbeds& image_embeds_tensor,
+@@ -2497,7 +2566,7 @@ namespace LLM {
+                                  bool return_all_hidden_states           = false,
+                                  const sd::Tensor<int32_t>& position_ids = {}) {
+             ggml_cgraph* gf        = new_graph_custom(LLM_GRAPH_SIZE);
+-            ggml_tensor* input_ids = make_input(input_ids_tensor);
++            ggml_tensor* input_ids = token_input(input_ids_tensor);
+             std::vector<std::pair<int, ggml_tensor*>> image_embeds;
+             image_embeds.reserve(image_embeds_tensor.size());
+             for (const auto& [idx, embed_tensor] : image_embeds_tensor) {
+@@ -2512,7 +2581,7 @@ namespace LLM {
+                 }
+             }
+ 
+-            int64_t n_tokens = input_ids->ne[0];
++            int64_t n_tokens = input_ids->type == GGML_TYPE_I32 ? input_ids->ne[0] : input_ids->ne[1];
+             for (const auto& image_embed : image_embeds) {
+                 n_tokens += image_embed.second->ne[1] - 1;
+             }
+@@ -2706,7 +2775,7 @@ namespace LLM {
+                                                const sd::Tensor<int32_t>& input_ids) {
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 ggml_cgraph* gf  = new_graph_custom(LLM_GRAPH_SIZE);
+-                ggml_tensor* ids = make_input(input_ids);
++                ggml_tensor* ids = token_input(input_ids);
+                 auto runner_ctx  = get_context();
+                 ggml_tensor* out = model.embed(&runner_ctx, ids);
+                 ggml_build_forward_expand(gf, out);
+diff --git a/src/model_io/tensor_storage.h b/src/model_io/tensor_storage.h
+index 1062174..99fe404 100644
+--- a/src/model_io/tensor_storage.h
++++ b/src/model_io/tensor_storage.h
+@@ -28,6 +28,9 @@ struct TensorStorage {
+     int64_t ne[SD_MAX_DIMS]     = {1, 1, 1, 1, 1};
+     int n_dims                  = 0;
+ 
++#if defined(__PROSPERO__)
++    std::string ps5_rows_path;
++#endif
+     std::string storage_key;
+     size_t file_index      = 0;
+     uint64_t file_id       = 0;
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index c3fcfcb..b01ef92 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -33,6 +33,7 @@
+ #if defined(__PROSPERO__)
+ #include <fcntl.h>
+ #include <cerrno>
++extern "C" void* ps5sd_vk_weight_ptr(ggml_tensor*);
+ extern "C" void* ps5sd_weights_open(const char*, int);
+ extern "C" bool ps5sd_weights_read(void*, int, char*, size_t, uint64_t);
+ extern "C" void ps5sd_weights_close(void*);
+@@ -289,6 +290,11 @@ bool ModelLoader::init_from_gguf_file(const std::string& file_path, const std::s
+         if (!starts_with(tensor_storage.name, prefix)) {
+             tensor_storage.name = prefix + tensor_storage.name;
+         }
++#if defined(__PROSPERO__)
++        if (tensor_storage.type == GGML_TYPE_Q8_0 && file_path.find("/app0/models/") == 0 &&
++            tensor_storage.n_dims == 2 && tensor_storage.ne[1] > 100000)
++            tensor_storage.ps5_rows_path = file_path;
++#endif
+         tensor_storage.file_index = file_index;
+ 
+         add_tensor_storage(tensor_storage);
+@@ -1393,11 +1399,19 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         tensor_storage.type == dst_tensor->type && !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
+                         nbytes_to_read == tensor_storage.nbytes() && nbytes_to_read == ggml_nbytes(dst_tensor) &&
+                         nbytes_to_read > k_staging_bytes) {
+-                        staging_buffer.resize(k_staging_bytes);
++                        char* mapped = nullptr;
++#if defined(__PROSPERO__)
++                        const char* uma = std::getenv("PS5SD_APR_UMA");
++                        if (apr.handle && uma && std::atoi(uma) == 1) {
++                            mapped = static_cast<char*>(ps5sd_vk_weight_ptr(dst_tensor));
++                            if (mapped) LOG_VERBOSE("APRLOAD mapped %zu bytes", nbytes_to_read);
++                        }
++#endif
++                        if (!mapped) staging_buffer.resize(k_staging_bytes);
+                         bool piece_failed = false;
+                         for (size_t done = 0; done < nbytes_to_read && !piece_failed;) {
+                             const size_t n = std::min(k_staging_bytes, nbytes_to_read - done);
+-                            char* buf      = (char*)staging_buffer.data();
++                            char* buf      = mapped ? mapped + done : (char*)staging_buffer.data();
+                             t0             = ggml_time_ms();
+                             if (mmapped) {
+                                 piece_failed = !mmapped->copy_data(buf, n, tensor_storage.offset + done);
+@@ -1411,7 +1425,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                 break;
+                             }
+                             t0 = ggml_time_ms();
+-                            {
++                            if (!mapped) {
+                                 std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
+                                 ggml_backend_tensor_set(dst_tensor, buf, done, n);
+                             }

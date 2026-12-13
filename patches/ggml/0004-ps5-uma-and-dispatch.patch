@@ -1,0 +1,77 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 5df442e..79bedff 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2921,6 +2921,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         }
+         return is_rdna3_or_4 ? 4u : rows;
+     };
++#if defined(__PROSPERO__)
++    // PS5LM 0031, restricted to supported power-of-two row counts.
++    if (device->architecture == AMD_RDNA2) {
++        const char * tune = getenv("GGML_VK_RDNA2_MATVEC");
++        if (tune && atoi(tune) == 1) {
++            rm_stdq = 2;
++            rm_kq = 4;
++        }
++        auto rows = [](const char * name, uint32_t original) -> uint32_t {
++            const char * v = getenv(name);
++            const int n = v ? atoi(v) : 0;
++            return n == 1 || n == 2 || n == 4 ? uint32_t(n) : original;
++        };
++        rm_stdq = rows("GGML_VK_RM_STDQ", rm_stdq);
++        rm_kq = rows("GGML_VK_RM_KQ", rm_kq);
++    }
++#endif
+     uint32_t rm_iq = 2 * rm_kq;
+ 
+     const bool use_subgroups = device->subgroup_arithmetic;
+@@ -13299,6 +13316,22 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     delete ctx;
+ }
+ 
++#if defined(__PROSPERO__)
++// Adapted from PS5LM 0030. Never expose views, noncoherent or unmapped buffers.
++extern "C" void * ps5sd_vk_weight_ptr(ggml_tensor * t) {
++    if (!t || !t->data || t->view_src || t->view_offs || !t->buffer ||
++        !ggml_backend_buffer_is_vk(t->buffer) || !ggml_is_contiguous(t)) return nullptr;
++    auto * context = static_cast<ggml_backend_vk_buffer_context *>(t->buffer->context);
++    if (!context) return nullptr;
++    vk_buffer b = context->dev_buffer;
++    const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
++    if (!b || !b->ptr || (b->memory_property_flags & flags) != flags) return nullptr;
++    const size_t off = vk_tensor_offset(t);
++    if (off > b->size || ggml_nbytes(t) > b->size - off) return nullptr;
++    return (uint8_t *)b->ptr + off;
++}
++#endif
++
+ void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
+     return vk_ptr_base;
+ 
+@@ -14900,6 +14933,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     ggml_vk_graph_batch local_batch;
+     auto & batch = ctx->extension_batch ? *ctx->extension_batch : local_batch;
+     auto & submitted_nodes = batch.submitted_nodes;
++#if defined(__PROSPERO__)
++    // Start the first batch early so recording the remainder overlaps GPU execution.
++    // Stay inside this graph and preserve the backend's normal fences.
++    const char * overlap = getenv("GGML_VK_EARLY_SUBMIT");
++    bool early = overlap && atoi(overlap) == 1 && !ctx->extension_batch &&
++                 ctx->device->support_async && !ctx->device->serialize_submissions &&
++                 !vk_perf_logger_enabled && cgraph->n_nodes >= 64;
++#endif
+     auto & submit_count = batch.submit_count;
+     auto & batch_flops = batch.batch_flops;
+     auto & total_flops = batch.total_flops;
+@@ -15275,6 +15316,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                       last_in_graph ||
+                       (almost_ready && !ctx->almost_ready_fence_pending);
+ 
++#if defined(__PROSPERO__)
++        if (early && submitted_nodes >= 7 && batch_flops > 0) submit = true;
++        if (submit) early = false;
++#endif
+         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, last_in_graph, almost_ready, submit);
+ 
+         if (vk_perf_logger_enabled && enqueued) {
