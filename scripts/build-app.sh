@@ -343,7 +343,22 @@ for lib in libSceAgc libSceAgcDriver; do
     "$app_src/ps5cc" -O2 -fPIC -c "$stub_c" -o "$obj/${lib}_stub.o"
     "$sdk/bin/prospero-lld" --shared -soname "$lib.prx" -o "$out/stubs/$lib.so" "$obj/${lib}_stub.o"
 done
-stubs=("$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so")
+# AMPR (hardware SSD APR DMA) comes from libSceAmpr.prx.
+cat > "$out/stubs/libSceAmpr.c" <<'AMPR_EOF'
+#include <stdint.h>
+int sceAmprCommandBufferConstructor(void *cb) { (void)cb; return -1; }
+int sceAmprCommandBufferReset(void *cb) { (void)cb; return -1; }
+int sceAmprCommandBufferSetBuffer(void *cb, void *mem, uint32_t size) { (void)cb; (void)mem; (void)size; return -1; }
+uint32_t sceAmprCommandBufferGetCurrentOffset(void *cb) { (void)cb; return 0; }
+int sceAmprAprCommandBufferConstructor(void *cb, void *map, void *sg) { (void)cb; (void)map; (void)sg; return -1; }
+int sceAmprAprCommandBufferReadFile(void *cb, void *map, void *sg, uint32_t id, void *dst, uint64_t size, uint64_t off) {
+    (void)cb; (void)map; (void)sg; (void)id; (void)dst; (void)size; (void)off; return -1;
+}
+AMPR_EOF
+"$app_src/ps5cc" -O2 -fPIC -c "$out/stubs/libSceAmpr.c" -o "$obj/libSceAmpr_stub.o"
+"$sdk/bin/prospero-lld" --shared -soname "libSceAmpr.prx" -o "$out/stubs/libSceAmpr.so" "$obj/libSceAmpr_stub.o"
+
+stubs=("$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" "$out/stubs/libSceAmpr.so")
 
 # ---- the link recipe -------------------------------------------------------------
 # shellcheck source=/dev/null
@@ -439,7 +454,7 @@ null_imports_report
 
 "$tool" link --in "$out/llvm-pie.elf" --out "$out/eboot.elf" \
     --stub-dir "$sdk/target/lib" --stub "$out/stubs/libSceAgc.so" \
-    --stub "$out/stubs/libSceAgcDriver.so" --module-sdk 0x02000009 \
+    --stub "$out/stubs/libSceAgcDriver.so" --stub "$out/stubs/libSceAmpr.so" --module-sdk 0x02000009 \
     --companion-sdk 0x08050001 --file-name eboot.elf
 
 # ---- the title folder ---------------------------------------------------------------
