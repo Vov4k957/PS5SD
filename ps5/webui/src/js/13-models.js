@@ -328,6 +328,7 @@
     if (why) main.appendChild(el('div', 'mmeta bad', why));
     addTags(main, tagsOf(m.name || m.id, m.files, videoOf(m, d), !!m.control_net, m.family));
     var spec = [bytes(m.bytes)];
+    if (m.packaged) spec.unshift('PKG');
     if (single && subMeta(m)) spec.push(subMeta(m));
     if (!single) spec.push(g.items.length + ' presets');
     main.appendChild(el('div', 'mmeta', spec.join(' · ')));
@@ -358,7 +359,7 @@
     var others = 0;
     for (i = 0; i < g.items.length; i++) if (g.items[i] !== m && g.items[i].kind === 'preset' && !g.items[i].base) others++;
     acts.appendChild(single ? itemMenu(m, g, d) : moreMenu(infoItems(g.def, g).concat([{ label: others ? 'Delete Standard' : 'Delete the model', danger: true,
-      disabled: !!deleteBlock(m, d) || !!st.sw, fn: function () { askDelete(m); } }]),
+      disabled: (m.packaged && m.kind === 'file') || !!deleteBlock(m, d) || !!st.sw, fn: function () { askDelete(m); } }]),
       deleteBlock(m, d) || (others ? 'Its saved presets go with it; ' + (others === 1 ? 'the other preset stays' : 'the ' + others + ' other presets stay') +
         ', and so do the files they use.' : '')));
     row.appendChild(acts);
@@ -461,7 +462,7 @@
       why = 'Delete the model under Models → Installed.';
       items.push({ label: 'Delete', danger: true, disabled: true, fn: function () {} });
     } else {
-      why = deleteBlock(v, d);
+      why = v.packaged && v.kind === 'file' ? 'Installed in the read-only PKG.' : deleteBlock(v, d);
       items.push({ label: 'Delete', danger: true, disabled: !!why || !!st.sw, fn: function () { askDelete(v); } });
     }
     return moreMenu(items, why);

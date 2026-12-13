@@ -363,7 +363,7 @@ struct WeightWindow {
 
 extern "C" void* ps5sd_weights_open(const char* path, int fd) {
     if (apr_wait_failed.load()) return nullptr;
-    if (fd < 0 || !path || std::strncmp(path, "/app0/models/", 13) ||
+    if (fd < 0 || !path || (std::strncmp(path, "/app0/models/", 13) && std::strncmp(path, "/app0/loras/", 12)) ||
         std::strstr(path, "/../") || std::strstr(path, "//")) return nullptr;
     const char* setting = std::getenv("PS5SD_APR");
     if (setting && !std::strcmp(setting, "0")) return nullptr;

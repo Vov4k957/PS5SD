@@ -462,6 +462,10 @@ title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titl
 app="$out/title/$title_id"
 rm -rf -- "$app"
 mkdir -p "$app/sce_sys" "$app/sce_module"
+mkdir -p "$app/models/text_encoders" "$app/models/vae" "$app/loras"
+for dir in models/text_encoders models/vae loras; do
+    echo "Optional packaged weights. You can delete this file." > "$app/$dir/README.txt"
+done
 "$tool" self --sign --in "$out/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
 cp "$param" "$app/sce_sys/param.json"
 # The home screen backgrounds (3840x2160 BC7 DDS) are made from

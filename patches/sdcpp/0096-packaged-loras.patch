@@ -1,0 +1,26 @@
+--- a/examples/server/runtime.cpp
++++ b/examples/server/runtime.cpp
+@@ -434,6 +434,13 @@
+ void refresh_lora_cache(ServerRuntime& rt) {
+     std::vector<LoraEntry> new_cache;
+     std::vector<ModelRoot> directories;
++#if defined(__PROSPERO__)
++    // Keep adapter names relative. The same key is used by presets and the UI.
++    std::set<std::string> ps5_lora_keys;
++    std::error_code pkg_ec;
++    if (fs::is_directory("/app0/loras", pkg_ec))
++        directories.push_back(make_model_root(fs::u8path("/app0/loras"), true));
++#endif
+     if (!rt.ctx_params->lora_model_dir.empty()) {
+         directories.push_back(make_model_root(fs::u8path(rt.ctx_params->lora_model_dir), true));
+     } else {
+@@ -474,6 +481,9 @@
+                 LoraEntry entry;
+                 entry.name         = it->path().stem().u8string();
+                 entry.path         = directory.primary ? relative : directory.id + "/" + relative;
++#if defined(__PROSPERO__)
++                if (!ps5_lora_keys.insert(entry.path).second) continue;
++#endif
+                 entry.fullpath     = it->path().u8string();
+                 entry.display_path = relative;
+                 entry.root         = directory.path;

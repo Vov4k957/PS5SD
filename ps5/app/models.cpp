@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "package_files.hpp"
 #include "models.hpp"
 
 #include <algorithm>
@@ -264,15 +265,7 @@ ModelEntry ModelLibrary::parse_preset(const std::string & id, const std::string 
         }
         // A relative path after a model option comes from the models directory.
         if (!e.args.empty() && is_model_path_option(e.args.back()) && line[0] != '/' && line[0] != '-') {
-            auto path = (fs::u8path(models_dir) / fs::u8path(line)).lexically_normal();
-#if defined(__PROSPERO__)
-            // Resolve once, before parsing headers, so metadata and weights come from the same file.
-            const auto rel = fs::u8path(line).lexically_normal();
-            if (!rel.empty() && rel.is_relative() && *rel.begin() != "..") {
-                const auto packaged = fs::u8path("/app0/models") / rel;
-                if (is_file(packaged)) path = packaged;
-            }
-#endif
+            const auto path = pkg::read(models_dir, line);
             line = path.u8string();
         }
         e.args.push_back(line);
@@ -294,12 +287,15 @@ std::vector<ModelEntry> ModelLibrary::list() const {
         text << f.rdbuf();
         presets.push_back(parse_preset(p.stem().u8string(), text.str()));
     }
-    ec.clear();
-    for (fs::directory_iterator it(fs::u8path(models_dir), ec), end; !ec && it != end; it.increment(ec)) {
-        const fs::path    p    = it->path();
-        const std::string name = p.filename().u8string();
-        if (is_checkpoint_name(name) && is_file(p)) {
-            files.push_back(file_entry(name, p.u8string()));
+    std::set<std::string> seen;
+    for (const auto& dir : {pkg::root(), fs::u8path(models_dir)}) {
+        if (dir.empty()) continue;
+        ec.clear();
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto p = it->path();
+            const auto name = p.filename().u8string();
+            if (is_checkpoint_name(name) && is_file(p) && seen.insert(name).second)
+                files.push_back(file_entry(name, p.u8string()));
         }
     }
     const auto by_id = [](const ModelEntry & a, const ModelEntry & b) { return a.id < b.id; };
@@ -341,7 +337,7 @@ bool ModelLibrary::find(const std::string & id_in, ModelEntry & out, std::string
         }
         return true;
     }
-    const fs::path file = fs::u8path(models_dir) / fs::u8path(id);
+    const fs::path file = pkg::read(models_dir, id);
     if (is_checkpoint_name(id) && is_file(file)) {
         out = file_entry(id, file.u8string());
         return true;
@@ -367,6 +363,10 @@ bool ModelLibrary::remove(const std::string & id_in, const std::vector<std::stri
     const fs::path preset    = fs::u8path(presets_dir) / fs::u8path(id + ".txt");
     const bool     is_preset = is_file(preset);
     const fs::path file      = fs::u8path(models_dir) / fs::u8path(id);
+    if (!is_preset && !pkg::packaged(id).empty()) {
+        error = "This model is part of the read-only PKG";
+        return false;
+    }
     if (!is_preset && !(is_checkpoint_name(id) && is_file(file))) {
         error = "no model " + id + " in " + models_dir + " or " + presets_dir;
         return false;
@@ -580,7 +580,7 @@ bool ModelLibrary::free_id(const std::string & name, std::string & id, std::stri
         id = n == 1 ? stem : stem + "-" + std::to_string(n);
         std::error_code ec;
         if (!fs::exists(fs::u8path(presets_dir) / fs::u8path(id + ".txt"), ec) &&
-            !fs::exists(fs::u8path(models_dir) / fs::u8path(id), ec)) {
+            pkg::packaged(id).empty() && !fs::exists(fs::u8path(models_dir) / fs::u8path(id), ec)) {
             return true;
         }
         if (n > 999) {
@@ -800,6 +800,7 @@ std::string model_path(const ModelEntry & e, const std::string & models_dir) {
     if (file.empty()) {
         return "";
     }
+    if (pkg::inside(file)) return fs::u8path(file).lexically_normal().lexically_relative(pkg::root()).generic_u8string();
     const fs::path rel = fs::u8path(file).lexically_normal().lexically_relative(fs::u8path(models_dir).lexically_normal());
     if (rel.empty() || !rel.is_relative() || *rel.begin() == "..") {
         return "";
@@ -917,7 +918,9 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "prompt", e.prompt_starter },
                          { "negative", e.negative_starter },
                          { "defaults", defaults },
-                         { "model_path", path } };
+                         { "model_path", path },
+                         { "packaged", !pkg::packaged(path).empty() && std::find(e.files.begin(), e.files.end(), pkg::packaged(path).u8string()) != e.files.end() },
+                         { "installed", e.missing.empty() } };
         // its info file and preview (lora_info.hpp), only when there
         if (!path.empty()) {
             const std::string file        = library.models_dir + "/" + path;
@@ -954,15 +957,20 @@ std::string loras_json(const std::string & dir) {
     std::vector<std::pair<std::string, uint64_t>> files;
     std::set<std::string>                         present;  // every file, for the sidecars and previews
     std::error_code                               ec;
-    const fs::path                                root = fs::u8path(dir);
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code e2;
-        if (it->is_regular_file(e2)) {
-            const std::string rel = it->path().lexically_relative(root).generic_u8string();
-            present.insert(rel);
-            if (is_checkpoint_name(it->path().filename().u8string())) {
-                const uint64_t size = it->file_size(e2);
-                files.emplace_back(rel, e2 ? 0 : size);
+    std::set<std::string> seen;
+    const auto writable = fs::u8path(dir);
+    for (const auto& root : {pkg::root(true), writable}) {
+        if (root.empty()) continue;
+        ec.clear();
+        for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            if (it->is_regular_file(e2)) {
+                const std::string rel = it->path().lexically_relative(root).generic_u8string();
+                if (root == writable) present.insert(rel);
+                if (is_checkpoint_name(it->path().filename().u8string())) {
+                    const uint64_t size = it->file_size(e2);
+                    if (seen.insert(rel).second) files.emplace_back(rel, e2 ? 0 : size);
+                }
             }
         }
     }
@@ -973,12 +981,13 @@ std::string loras_json(const std::string & dir) {
         nlohmann::json entry = { { "name", fs::u8path(f.first).stem().u8string() },
                                  { "path", f.first },
                                  { "bytes", f.second },
-                                 { "family", net_family((root / fs::u8path(f.first)).u8string()) } };
+                                 { "packaged", !pkg::packaged(f.first, true).empty() },
+                                 { "family", net_family(pkg::read(dir, f.first, true).u8string()) } };
         // what the LoRA's info file and preview say (lora_info.hpp), only when known
         const bool has_sidecar = exists(sidecar_path(f.first));
         const bool has_preview = !find_preview(f.first, exists).empty();
         if (has_sidecar || has_preview) {
-            const nlohmann::json extras = lora_list_extras(has_sidecar ? read_sidecar((root / fs::u8path(f.first)).u8string())
+            const nlohmann::json extras = lora_list_extras(has_sidecar ? read_sidecar((writable / fs::u8path(f.first)).u8string())
                                                                       : nlohmann::json::object(),
                                                            has_sidecar, has_preview);
             for (const auto & kv : extras.items()) {
@@ -993,23 +1002,28 @@ std::string loras_json(const std::string & dir) {
 std::string model_files_json(const std::string & dir) {
     std::vector<std::pair<std::string, uint64_t>> files;
     std::error_code                               ec;
-    const fs::path                                root = fs::u8path(dir);
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code e2;
-        if (!it->is_regular_file(e2)) {
-            continue;
-        }
-        const std::string rel  = it->path().lexically_relative(root).generic_u8string();
-        const std::string name = it->path().filename().u8string();
-        if (is_checkpoint_name(name) || (rel.rfind("tokenizers/", 0) == 0 && lower(it->path().extension().u8string()) == ".json")) {
-            const uint64_t size = it->file_size(e2);
-            files.emplace_back(rel, e2 ? 0 : size);
+    std::set<std::string> seen;
+    const auto writable = fs::u8path(dir);
+    for (const auto& root : {pkg::root(false), writable}) {
+        if (root.empty()) continue;
+        ec.clear();
+        for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            if (!it->is_regular_file(e2)) {
+                continue;
+            }
+            const std::string rel  = it->path().lexically_relative(root).generic_u8string();
+            const std::string name = it->path().filename().u8string();
+            if (is_checkpoint_name(name) || (rel.rfind("tokenizers/", 0) == 0 && lower(it->path().extension().u8string()) == ".json")) {
+                const uint64_t size = it->file_size(e2);
+                if (seen.insert(rel).second) files.emplace_back(rel, e2 ? 0 : size);
+            }
         }
     }
     std::sort(files.begin(), files.end());
     nlohmann::json list = nlohmann::json::array();
     for (const auto & f : files) {
-        const std::string full = (root / fs::u8path(f.first)).u8string();
+        const std::string full = pkg::read(dir, f.first).u8string();
         const bool        tok  = lower(fs::u8path(f.first).extension().u8string()) == ".json";
         nlohmann::json    format = nullptr;
         if (!tok) {
@@ -1018,7 +1032,7 @@ std::string model_files_json(const std::string & dir) {
                 format = { { "file", fs::u8path(f.first).filename().u8string() }, { "label", nf.label }, { "note", nf.note }, { "loads", nf.loads } };
             }
         }
-        list.push_back({ { "path", f.first },
+        list.push_back({ { "path", f.first }, { "packaged", pkg::inside(full) },
                          { "bytes", f.second },
                          { "part", tok ? "tokenizer" : net_part(full) },
                          { "family", tok ? "" : net_family(full) },

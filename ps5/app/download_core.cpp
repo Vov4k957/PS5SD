@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "package_files.hpp"
 #include "download_core.hpp"
 
 #include <algorithm>
@@ -445,7 +446,7 @@ const CatalogEntry * find_catalog(const std::string & id) {
 }
 
 bool catalog_file_present(const CatalogFile & f, const std::string & models_dir) {
-    const fs::path p = fs::u8path(models_dir) / fs::u8path(f.dest);
+    const fs::path p = pkg::read(models_dir, f.dest);
     return is_file_of_size(p, f.bytes) || (f.alt_bytes != 0 && is_file_of_size(p, f.alt_bytes));
 }
 

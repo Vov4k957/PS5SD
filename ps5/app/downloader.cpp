@@ -2,6 +2,7 @@
 // the retries and the record of finished pieces follow its payload's
 // downloader (ps5/ps5lm/app.cpp), the queue its app's (ps5/app/market.cpp).
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "package_files.hpp"
 #include "downloader.hpp"
 
 #include <fcntl.h>
@@ -78,7 +79,7 @@ std::string loras_root() {
 }
 
 std::string models_path(const std::string & dest) {
-    return models_root() + "/" + dest;
+    return pkg::read(models_root(), dest).u8string();
 }
 
 // Where a download of kind ("models", "loras" or "upscalers") lands.
@@ -1084,6 +1085,8 @@ int answer(std::string & out, int status, const std::string & body) {
 // for this file alone (202, or an error with out set).
 int enqueue_locked(const std::string & url, const std::string & kind, const std::string & dest,
                    const std::string & catalog_id, std::vector<DownloadRecord> & added, std::string & out) {
+    if ((kind == "models" || kind == "loras") && !pkg::packaged(dest, kind == "loras").empty())
+        return answer(out, 409, error_json(dest + " is installed in the PKG. Choose another filename."));
     const std::string id   = download_id(download_key(kind, dest));
     Item *            item = find_item_locked(id);
     if (item != nullptr) {
@@ -1539,6 +1542,19 @@ void downloader_start(const DownloaderConfig & config) {
         if (config.roots_there) {
             std::error_code ec;
             fs::create_directories(fs::u8path(config.models_dir), ec);
+        }
+    }
+    // A complete bundled catalog set needs its preset but no download.
+    if (!pkg::root().empty()) {
+        for (const auto& entry : catalog()) {
+            const auto path = config.presets_dir + "/" + entry.id + ".txt";
+            if (file_exists(path)) continue;
+            for (const auto& file : entry.files) {
+                if (!pkg::packaged(file.dest).empty()) {
+                    write_preset_if_complete(entry.id);
+                    break;
+                }
+            }
         }
     }
     size_t queued = 0;

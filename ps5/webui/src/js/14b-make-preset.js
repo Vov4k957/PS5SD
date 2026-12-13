@@ -100,17 +100,51 @@
       var from = presetOfFamily(fam, models);
       if (from) {
         req('GET', APP + '/presets/' + encodeURIComponent(from.id), null, function (c2, d2) {
-          if (c2 !== 200 || !d2 || typeof d2.text !== 'string') { openNew(m, draftFromRecipe(m, fam, files)); return; }
+          if (c2 !== 200 || !d2 || typeof d2.text !== 'string') { openNew(m, draftFromRecipe(m, fam, files), files); return; }
           openNew(m, { text: draftFromPreset(m, d2.text),
-            notes: [{ text: 'The text encoder, the VAE and the settings are those of ' + titleOf(from) + ', also ' + fam + '.' }] });
+            notes: [{ text: 'The text encoder, the VAE and the settings are those of ' + titleOf(from) + ', also ' + fam + '.' }] }, files);
         });
       } else {
-        openNew(m, draftFromRecipe(m, fam, files));
+        openNew(m, draftFromRecipe(m, fam, files), files);
       }
     });
   }
 
-  function openNew(m, draft) {
+  // Allow locally named components without guessing compatibility from the filename.
+  function componentChoices(note, files, opt, current) {
+    var part = partOfOption(opt), select = document.createElement('select');
+    select.setAttribute('aria-label', opt);
+    select.style.maxWidth = '100%';
+    select.appendChild(el('option', '', 'Choose ' + part + ' (' + opt + ')'));
+    select.options[0].value = '';
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i];
+      if (f.format && !f.format.loads) continue;
+      if (f.part !== part && !(part === 'VAE' && /^vae\//i.test(f.path)) &&
+          !(part === 'text encoder' && /^text_encoders\//i.test(f.path))) continue;
+      if (/[\r\n]/.test(f.path)) continue;
+      var item = el('option', '', (f.packaged ? '[PKG] ' : '') + f.path);
+      item.value = f.path;
+      select.appendChild(item);
+      if (current === f.path) item.selected = true;
+    }
+    if (select.options.length < 2) return;
+    select.onchange = function () {
+      var box = $('pe-text'), lines = box.value.split(/\r?\n/);
+      if (!select.value) return;
+      for (var j = 0; j + 1 < lines.length; j++) {
+        if (trim(lines[j]) === opt && trim(lines[j + 1]).charAt(0) !== '-') {
+          lines[j + 1] = select.value;
+          box.value = lines.join('\n');
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          break;
+        }
+      }
+    };
+    note.appendChild(select);
+  }
+
+  function openNew(m, draft, files) {
     peFor = null;
     peNew = m;
     dlgFrom = document.activeElement;
@@ -121,6 +155,12 @@
     var fam = m.family ? m.family + ' diffusion model. ' : '';
     note.appendChild(el('span', '', fam + 'Check the lines, then Save; Use on the new preset loads it.'));
     for (var i = 0; i < draft.notes.length; i++) note.appendChild(el('span', 'pe-line' + (draft.notes[i].bad ? ' bad' : ''), draft.notes[i].text));
+    var lines = draft.text.split(/\r?\n/);
+    for (var k = 0; k + 1 < lines.length; k++) {
+      var opt = trim(lines[k]);
+      if (/^--(llm|vae|clip_l|clip_g|t5xxl|tokenizer)$/.test(opt))
+        componentChoices(note, files || [], opt, trim(lines[k + 1]));
+    }
     show('pe-note', true);
     disarmPeHelp();
     text($('pe-err'), '');

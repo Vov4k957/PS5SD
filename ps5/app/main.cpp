@@ -75,6 +75,7 @@ void ps5sd_apr_test(const char * path);
 #include "ggml-backend.h"
 #include "ggml-vulkan.h"
 #include "download_core.hpp"
+#include "package_files.hpp"
 #include "gallery_labels.hpp"
 #include "prompt_tags.hpp"
 #include "prompt_books.hpp"
@@ -1869,7 +1870,8 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
     }
     std::vector<std::string> files;
     for (const std::string & l : loras) {
-        files.push_back(resolved ? l : lora_path_in(loras_dir(), l));
+        const auto bundled = resolved ? std::filesystem::path{} : pkg::packaged(l, true);
+        files.push_back(resolved ? l : bundled.empty() ? lora_path_in(loras_dir(), l) : bundled.string());
     }
     std::vector<std::string> unreadable;
     const std::string        why = lora_memory_check(entry.args, files, (uint64_t) sceKernelGetDirectMemorySize(),
@@ -2758,6 +2760,9 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         if (!valid_dest(path, error)) {
             out    = error_json("not a LoRA file: " + path);
             status = 400;
+        } else if (!pkg::packaged(path, true).empty()) {
+            out = error_json("This LoRA is part of the read-only PKG");
+            status = 409;
         } else if (::unlink((std::string(loras_dir()) + "/" + path).c_str()) == 0) {
             // its info file and preview go with it (lora_info.hpp)
             remove_lora_extras(std::string(loras_dir()) + "/" + path);

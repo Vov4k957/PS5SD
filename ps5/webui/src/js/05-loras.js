@@ -167,7 +167,7 @@
       var picked = false;
       for (var n = 0; n < loraSel.length; n++) if (loraSel[n].path === list[k].path) picked = true;
       if (picked) continue;
-      var label = readable(list[k].name || loraName(list[k].path));
+      var label = readable(list[k].name || loraName(list[k].path)) + (list[k].packaged ? ' [PKG]' : '');
       var of2 = otherFamily(list[k].path, list[k].name, fam);
       out.push({ path: list[k].path, label: label, other: of2, mine: !of2,
         hay: (label + ' ' + list[k].path + ' ' + (list[k].trigger || '') + ' ' + (list[k].family || '')).toLowerCase() });
@@ -600,7 +600,7 @@
       row.appendChild(pic);
     }
     var main = el('div', 'mmain');
-    main.appendChild(el('div', 'mname', readable(l.name || loraName(l.path))));
+    main.appendChild(el('div', 'mname', readable(l.name || loraName(l.path)) + (l.packaged ? ' [PKG]' : '')));
     var titems = loraItems(l);
     if (titems.length) {
       // the words that are on; an off one is dimmed
@@ -627,7 +627,7 @@
       items.push({ label: 'Info', fn: function () { openLoraInfo(l); } });
       items.push({ label: 'Look up online', disabled: !!loraBusy[l.path] || !!look, fn: function () { lookupOne(l); } });
     }
-    items.push({ label: 'Delete', danger: true, fn: function () { askDeleteLora(l); } });
+    if (!l.packaged) items.push({ label: 'Delete', danger: true, fn: function () { askDeleteLora(l); } });
     acts.appendChild(moreMenu(items, ''));
     row.appendChild(acts);
     return row;

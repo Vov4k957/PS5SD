@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "package_files.hpp"
 #include "lora_info.hpp"
 
 #include <fcntl.h>
@@ -1466,7 +1467,7 @@ bool target_file(const Target & t, const std::string & dir, const std::string & 
         return false;
     }
     file = dir + "/" + rel;
-    if (!is_file(file)) {
+    if (!is_file(file) && pkg::packaged(rel, !t.model).empty()) {
         out    = err_json(std::string("no ") + t.noun() + " " + rel, missing_code);
         status = 404;
         return false;
@@ -1751,7 +1752,8 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
         }
         // The file's SHA-256, kept while its size and time stay the same.
         struct stat st;
-        if (::stat(file.c_str(), &st) != 0) {
+        const auto weights = pkg::read(dir, rel, !t.model).u8string();
+        if (::stat(weights.c_str(), &st) != 0) {
             out = err_json(std::string("no ") + t.noun() + " " + rel, t.model ? "no_model" : "no_lora");
             return 404;
         }
@@ -1765,7 +1767,7 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
                             m_it->is_number_integer() && s_it->get<uint64_t>() == size && m_it->get<int64_t>() == mtime;
         if (!cached) {
             std::string error;
-            if (!sha256_file(file, sha, error, io.cancelled)) {
+            if (!sha256_file(weights, sha, error, io.cancelled)) {
                 if (stopping()) {
                     return stop();
                 }
