@@ -236,6 +236,7 @@ fi
 cxx "${eh[@]}" -I "$headers/include" "${sdinc[@]}" "${kitinc[@]}" -I "$app_src" \
     -c "$app_src/main.cpp" -o "$obj/main.o"
 cxx "${eh[@]}" "${sdinc[@]}" -c "$app_src/gen_args.cpp" -o "$obj/gen_args.o"
+cxx "${eh[@]}" -c "$app_src/apr_test.cpp" -o "$obj/apr_test.o"
 cxx "${eh[@]}" -c "$app_src/app_status.cpp" -o "$obj/app_status.o"
 cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/console_stats.cpp" -o "$obj/console_stats.o"
 # The model library (presets, checkpoints) and its JSON, with sd.cpp's nlohmann json; C++17,
@@ -271,7 +272,7 @@ rm -f "$obj/libps5app_compat.a"
 "$sdk/bin/llvm-ar" rcs "$obj/libps5app_compat.a" "$obj/compat_app.o"
 cxx -fno-exceptions -fno-rtti -c "$vk/tooling/native/app_crt.cpp" -o "$obj/app_crt.o"
 cxx -fexceptions -fcxx-exceptions -c "$app_src/cpp_runtime.cpp" -o "$obj/app_cpp_runtime.o"
-app_objects=("$obj/app_crt.o" "$obj/app_cpp_runtime.o" "$obj/main.o" "$obj/gen_args.o" "$obj/app_status.o" "$obj/console_stats.o"
+app_objects=("$obj/app_crt.o" "$obj/app_cpp_runtime.o" "$obj/main.o" "$obj/apr_test.o" "$obj/gen_args.o" "$obj/app_status.o" "$obj/console_stats.o"
     "$obj/models.o" "$obj/net_family.o" "$obj/lora_info.o" "$obj/mem_fit.o" "$obj/gallery_labels.o" "$obj/prompt_tags.o" "$obj/download_core.o" "$obj/downloader.o" "$obj/https_client.o" "$obj/ftp_writer.o" "$obj/upload.o")
 [ "$display" = 1 ] && app_objects+=("$obj/display.o" "$obj/dashboard.o" "$obj/qrcodegen.o" "$obj/pad_input.o" "$obj/image_file.o")
 
