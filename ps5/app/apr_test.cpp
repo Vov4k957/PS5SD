@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // APR ABI and memory helpers adapted from cobanov/PS5LM, 95dc512,
-// patches/0041-ps5-apr-prefetch.patch. Benchmark only, no model state.
+// patches/0041-ps5-apr-prefetch.patch. Benchmark and packaged weight reader.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <cstdlib>
+#include <atomic>
+#include <new>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -198,4 +201,117 @@ void ps5sd_apr_test(const char * path) {
                     pass?"second":"first",mib,mib/p,mib/a,p/a);
     }
     std::printf("ps5sd: APRTEST verified %u MiB, byte comparison OK\n",(unsigned)(32*count));
+}
+
+// One window per loader worker. Only the aligned direct-memory buffer is
+// exposed to APR. Tensor offsets and destinations can have arbitrary alignment.
+namespace {
+std::atomic<bool> apr_wait_failed{false};
+struct WeightWindow {
+    Reader reader;
+    uint64_t size = 0, start = 0, valid = 0, transferred = 0, delivered = 0;
+    bool disabled = false;
+    static constexpr uint64_t page = 16384;
+    bool fill(int fd, uint64_t off) {
+        start = off - off % page;
+        valid = std::min<uint64_t>(Reader::block, size - start);
+        valid -= valid % page;
+        if (!valid) return false;
+        ps5_ampr_cb cb{};
+        Reader::init_cb(cb, reader.cmd.va, Reader::CMD_SLOT_BYTES);
+        if (!Reader::add_read_cmds(cb, reader.id, reader.data.va, valid, start)) return false;
+        uint32_t job = 0;
+        int rc = sceKernelAprSubmitCommandBufferAndGetId(&cb, 1, &job);
+        if (!rc) {
+            rc = sceKernelAprWaitCommandBuffer(job);
+            if (rc) {
+                // Completion is uncertain. Never recycle a possible DMA target.
+                apr_wait_failed.store(true);
+                reader.cmd = {};
+                reader.data = {};
+            }
+        }
+        if (rc) {
+            std::printf("ps5sd: APRLOAD command rc=%#x\n", (unsigned)rc);
+            return false;
+        }
+        if (!transferred) {
+            // The command has finished. Reuse its spare space for a reference read.
+            auto *reference = reader.cmd.va + Reader::CMD_SLOT_BYTES;
+            if (::pread(fd, reference, page, (off_t)start) != (ssize_t)page ||
+                std::memcmp(reference, reader.data.va, page)) {
+                std::printf("ps5sd: APRLOAD first page verification failed\n");
+                return false;
+            }
+            std::printf("ps5sd: APRLOAD first page OK\n");
+        }
+        transferred += valid;
+        return true;
+    }
+};
+}
+
+extern "C" void* ps5sd_weights_open(const char* path, int fd) {
+    if (apr_wait_failed.load()) return nullptr;
+    if (fd < 0 || !path || std::strncmp(path, "/app0/models/", 13) ||
+        std::strstr(path, "/../") || std::strstr(path, "//")) return nullptr;
+    const char* setting = std::getenv("PS5SD_APR");
+    if (setting && !std::strcmp(setting, "0")) return nullptr;
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)Reader::block) return nullptr;
+    auto* w = new (std::nothrow) WeightWindow();
+    if (!w) return nullptr;
+    uint32_t bad = 0;
+    auto& r = w->reader;
+    if (sceKernelAprResolveFilepathsToIds(&path, 1, &r.id, &bad) || r.id == Reader::INVALID_ID ||
+        sceKernelAprGetFileSize(r.id, &w->size) || w->size != (uint64_t)st.st_size ||
+        !r.cmd.alloc(Reader::CMD_POOL_BYTES, 3, 0xf3) || !r.data.alloc(Reader::block, 0, 0xf3)) {
+        std::printf("ps5sd: APRLOAD setup failed, using pread %s\n", path);
+        delete w;
+        return nullptr;
+    }
+    std::printf("ps5sd: APRLOAD open %s\n", path);
+    return w;
+}
+
+extern "C" bool ps5sd_weights_read(void* handle, int fd, char* dst, size_t n, uint64_t off) {
+    auto* w = static_cast<WeightWindow*>(handle);
+    if (!w || w->disabled || off > w->size || n > w->size - off) return false;
+    while (n) {
+        if (off < w->start || off - w->start >= w->valid) {
+            // Leave the short final page to pread, without re-reading the tensor.
+            if (w->size - off <= w->size % WeightWindow::page) {
+                while (n) {
+                    const auto got = ::pread(fd, dst, n, (off_t)off);
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) return false;
+                    n -= got;
+                    dst += got;
+                    off += got;
+                }
+                return true;
+            }
+            if (!w->fill(fd, off)) {
+                w->disabled = true;
+                std::printf("ps5sd: APRLOAD fallback to pread at %llu\n", (unsigned long long)off);
+                return false; // outer reader retries the entire request
+            }
+        }
+        const size_t pos = (size_t)(off - w->start);
+        const size_t take = std::min<size_t>(n, w->valid - pos);
+        std::memcpy(dst, w->reader.data.va + pos, take);
+        w->delivered += take;
+        n -= take;
+        dst += take;
+        off += take;
+    }
+    return true;
+}
+
+extern "C" void ps5sd_weights_close(void* handle) {
+    auto* w = static_cast<WeightWindow*>(handle);
+    if (!w) return;
+    std::printf("ps5sd: APRLOAD fetched %.2f MiB, copied %.2f MiB%s\n",
+                w->transferred / 1048576., w->delivered / 1048576., w->disabled ? " (fallback)" : "");
+    delete w;
 }

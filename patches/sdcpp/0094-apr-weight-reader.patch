@@ -1,0 +1,32 @@
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -32,6 +32,10 @@
+ 
+ #if defined(__PROSPERO__)
+ #include <fcntl.h>
++#include <cerrno>
++extern "C" void* ps5sd_weights_open(const char*, int);
++extern "C" bool ps5sd_weights_read(void*, int, char*, size_t, uint64_t);
++extern "C" void ps5sd_weights_close(void*);
+ #include <unistd.h>
+ #endif
+ #include "json.hpp"
+@@ -1257,12 +1261,18 @@
+                         }
+                     }
+                 } close_fd{fd};
++                struct AprScope {
++                    void* handle;
++                    ~AprScope() { ps5sd_weights_close(handle); }
++                } apr{ps5sd_weights_open(file_path.c_str(), fd)};
+ #endif
+                 auto read_file_at = [&](char* buf, size_t n, uint64_t offset) -> bool {
+ #if defined(__PROSPERO__)
+                     if (fd >= 0) {
++                        if (apr.handle && ps5sd_weights_read(apr.handle, fd, buf, n, offset)) return true;
+                         for (size_t done = 0; done < n;) {
+                             const ssize_t got = ::pread(fd, buf + done, n - done, (off_t)(offset + done));
++                            if (got < 0 && errno == EINTR) continue;
+                             if (got <= 0) {
+                                 return false;
+                             }

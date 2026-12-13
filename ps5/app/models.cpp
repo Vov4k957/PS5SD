@@ -264,7 +264,16 @@ ModelEntry ModelLibrary::parse_preset(const std::string & id, const std::string 
         }
         // A relative path after a model option comes from the models directory.
         if (!e.args.empty() && is_model_path_option(e.args.back()) && line[0] != '/' && line[0] != '-') {
-            line = (fs::u8path(models_dir) / fs::u8path(line)).lexically_normal().u8string();
+            auto path = (fs::u8path(models_dir) / fs::u8path(line)).lexically_normal();
+#if defined(__PROSPERO__)
+            // Resolve once, before parsing headers, so metadata and weights come from the same file.
+            const auto rel = fs::u8path(line).lexically_normal();
+            if (!rel.empty() && rel.is_relative() && *rel.begin() != "..") {
+                const auto packaged = fs::u8path("/app0/models") / rel;
+                if (is_file(packaged)) path = packaged;
+            }
+#endif
+            line = path.u8string();
         }
         e.args.push_back(line);
     }
