@@ -1,7 +1,8 @@
-name: build
+name: PS5SD V5 - Fast CI
 
 on:
   push:
+    branches: ['ci/ps5sd-fast']
   pull_request:
   workflow_dispatch:
 
@@ -18,10 +19,11 @@ jobs:
   # package list lives in one place. The repository is checked out on the runner and
   # mounted into the container at /work.
   title:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       IMAGE: ps5sd-build
+      BUILD_JOBS: '4'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,19 +51,38 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ${{ env.IMAGE }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=ps5sd-fast
+          cache-to: type=gha,mode=max,scope=ps5sd-fast
 
-      - name: Cache .deps
-        uses: actions/cache@v4
+      - name: Fingerprint the driver build inputs
+        id: toolchain
+        run: |
+          abi=$(docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work "$IMAGE" bash .github/ci/fast-build.sh key scripts/setup-deps.sh)
+          echo "abi=$abi" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled RADV and Vulkan headers
+        uses: actions/cache@v5
         with:
-          path: .deps
-          key: ps5sd-deps-${{ runner.os }}-${{ hashFiles('scripts/setup-deps.sh', 'scripts/build-opengl-sdk.sh', 'patches/mesa/**') }}
-          restore-keys: |
-            ps5sd-deps-${{ runner.os }}-
+          path: .ci-cache/radv
+          key: ps5sd-radv-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}
 
-      # ps5-opengl built from source takes the better part of an hour, so it has a cache of its
-      # own, saved as soon as it is built (the .deps cache is only saved when the whole job passes).
+      - name: Restore C and C++ compiler cache
+        uses: actions/cache@v5
+        with:
+          path: .ci-cache/objects
+          key: ps5sd-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-${{ github.sha }}
+          restore-keys: |
+            ps5sd-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-
+
+      - name: Restore the payload SDK and zlib
+        uses: actions/cache@v5
+        with:
+          path: |
+            .deps/src/PS5_Vulkan/.deps/native/ps5-payload-sdk
+            .deps/src/PS5_Vulkan/.deps/native/zlib
+          key: ps5sd-sdk-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}
+
+      # Save the OpenGL SDK as soon as it builds, even if a later step fails.
       - name: Restore the ps5-opengl SDK
         id: glcache
         uses: actions/cache/restore@v4
@@ -75,7 +96,7 @@ jobs:
         env:
           PS5SD_DISPLAY: "1"
         run: |
-          docker run --rm --platform linux/amd64 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
+          docker run --rm --cpus "$BUILD_JOBS" --platform linux/amd64 -e BUILD_JOBS -e CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" -e PS5SD_FAST_CI=1 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
             bash -c 'git config --global --add safe.directory "*" && scripts/setup-deps.sh'
 
       - name: Save the ps5-opengl SDK
@@ -107,8 +128,8 @@ jobs:
         env:
           PS5SD_DISPLAY: "1"
         run: |
-          docker run --rm --platform linux/amd64 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
-            bash -c 'git config --global --add safe.directory "*" && scripts/build-app.sh'
+          docker run --rm --cpus "$BUILD_JOBS" --platform linux/amd64 -e BUILD_JOBS -e CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS" -e PS5SD_FAST_CI=1 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
+            bash -c 'git config --global --add safe.directory "*" && bash .github/ci/fast-build.sh title'
 
       # The launch payload (ps5-homebrew-dev-protocol, title id compiled in), so the PC that
       # deploys needs no payload SDK: scripts/fetch-artifact.sh downloads it with the title.
@@ -159,6 +180,12 @@ jobs:
   host:
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ci-cache/host
+      CCACHE_MAXSIZE: 400M
+      CCACHE_COMPILERCHECK: content
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
         with:
@@ -186,11 +213,22 @@ jobs:
       - name: OpenAPI description
         run: python3 scripts/check-openapi.py
 
+      - name: Enable the host compiler cache
+        run: |
+          if ! command -v ccache >/dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache; fi
+
+      - uses: actions/cache@v5
+        with:
+          path: .ci-cache/host
+          key: ps5sd-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            ps5sd-host-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build stable-diffusion.cpp (CPU)
         run: |
           cmake -S third_party/stable-diffusion.cpp -B build/host-sd -DCMAKE_BUILD_TYPE=Release \
             -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF \
-            -DSD_METAL=OFF -DGGML_METAL=OFF
+            -DGGML_CCACHE=OFF -DSD_METAL=OFF -DGGML_METAL=OFF
           cmake --build build/host-sd --target sd-cli sd-server --parallel "$(sysctl -n hw.ncpu)"
           cli=$(find build/host-sd -name sd-cli -type f | head -1)
           test -n "$cli"
@@ -206,3 +244,7 @@ jobs:
           else
             echo "no ps5/app/tests/CMakeLists.txt, skipping"
           fi
+
+      - name: Report host compiler cache usage
+        if: always()
+        run: ccache --show-stats || true

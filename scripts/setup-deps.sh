@@ -146,9 +146,13 @@ log "PS5_Vulkan: tools/setup-native-dependencies.sh"
 (cd "$vk" && bash tools/setup-native-dependencies.sh > /dev/null)
 
 # RADV, release build, from PS5_Mesa as patched. Skips itself when the install
-# already is this revision. Takes a long time the first time (cache .deps in CI).
+# already is this revision. CI restores a verified driver before this check.
 log "PS5_Vulkan: tools/build-radv.sh release at ${mesa_head:0:12}"
-(cd "$vk" && PS5_MESA_REVISION="$mesa_head" bash tools/build-radv.sh release)
+if [[ ${PS5SD_FAST_CI:-0} == 1 ]]; then
+    bash "$root/.github/ci/fast-build.sh" radv "$vk" "$mesa_head"
+else
+    (cd "$vk" && PS5_MESA_REVISION="$mesa_head" bash tools/build-radv.sh release)
+fi
 
 # The host tool and libc.prx. `make app` also links PS5_Vulkan's own demo title,
 # which may fail at this revision; that does not matter here (checked below).

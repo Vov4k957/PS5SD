@@ -9,6 +9,7 @@ clang
 llvm
 lld
 cmake
+ccache
 ninja
 meson
 glslang
