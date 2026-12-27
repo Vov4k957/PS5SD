@@ -5,7 +5,7 @@
 #
 # What it does:
 #   1. copies third_party/stable-diffusion.cpp to a scratch directory (the
-#      submodule checkout stays clean) and applies patches/sdcpp/005*.patch and later
+#      submodule checkout stays clean) and applies sd.cpp patches from 0050 onward
 #      (PATCHES=all applies every patches/sdcpp/*.patch)
 #   2. puts the web UI together (scripts/bundle-webui.sh) and embeds it with
 #      scripts/embed-file.sh
@@ -116,13 +116,14 @@ SRC="$WORK/src"
 echo "== copying stable-diffusion.cpp to $SRC"
 run rsync -a --delete --exclude .git --exclude assets --exclude docs --exclude examples/server/frontend "$SD/" "$SRC/"
 
-if [ "${PATCHES:-}" = all ]; then
-    PATCH_GLOB=("$PS5SD_ROOT"/patches/sdcpp/0*.patch)
-else
-    PATCH_GLOB=("$PS5SD_ROOT"/patches/sdcpp/00[5-9]*.patch)
-fi
+PATCH_GLOB=("$PS5SD_ROOT"/patches/sdcpp/*.patch)
 for p in "${PATCH_GLOB[@]}"; do
     [ -f "$p" ] || continue
+    # Keep the application-only patches before 0050 out of the default set.
+    # An upper bound of 0099 would silently drop 0100 and later patches.
+    if [ "${PATCHES:-}" != all ]; then
+        case "${p##*/}" in 00[0-4][0-9]-*) continue ;; esac
+    fi
     echo "== applying $(basename "$p")"
     # GIT_CEILING_DIRECTORIES: the scratch copy may sit inside another repository
     # (.deps/ of this one); without it git apply would take the patch paths
