@@ -3,7 +3,10 @@
 
     python scripts/webui-dev.py [--port 8787] [--target http://10.0.0.101:7860] [--mock-downloads] [--mock-models]
                                 [--mock-storage] [--mock-gallery N] [--mock-prompts] [--mock-promptbooks]
-                                [--mock-generate] [--read-only]
+                                [--mock-generate] [--read-only] [--offline]
+
+Use --offline for local-only mock data. Unknown routes return 404 and the page cannot
+connect to other origins, including the release checker.
 
 The page is put together from ps5/webui/src on every request (as scripts/bundle-webui.sh does
 for the build), so an edit shows after a reload.
@@ -105,10 +108,10 @@ def bundle():
     """page.html with each "@@include <file>" line replaced by that file, as bytes."""
     out = []
     with open(os.path.join(SRC, "page.html"), "rb") as f:
-        for line in f.read().split(b"\n"):
+        for line in f.read().replace(b"\r\n", b"\n").split(b"\n"):
             if line.startswith(b"@@include "):
                 with open(os.path.join(SRC, line[10:].decode()), "rb") as part:
-                    text = part.read()
+                    text = part.read().replace(b"\r\n", b"\n")
                     out.append(text[:-1] if text.endswith(b"\n") else text)
             else:
                 out.append(line)
@@ -1796,18 +1799,24 @@ class MockGenerate:
                 self.jobs[jid] = {"t": time.time(), "body": j}
             return 202, {"id": jid, "status": "queued"}
         m = re.match(r"^/sdcpp/v1/jobs/(mock-\d+)(/cancel)?$", route)
-        if m:
+        if m and method == ("POST" if m.group(2) else "GET"):
             with self.lock:
                 job = self.jobs.get(m.group(1))
-                if job and m.group(2):
+                if not job:
+                    return 404, {"error": "no such job"}
+                running = time.time() - job["t"] < 0.5
+                if m.group(2) and (running or "text" in job):
                     job["cancelled"] = True
-            if not job:
-                return 404, {"error": "no such job"}
+                cancelled = job.get("cancelled")
             if "text" in job:
                 return 200, self.txt_job(m.group(1), job)
-            if m.group(2):
-                return 200, {"id": m.group(1), "status": "cancelled"}
-            if time.time() - job["t"] < 0.5:
+            # Once cancelled, an image cannot reappear on a later poll.
+            # A late cancellation of a completed image returns that image.
+            if cancelled:
+                return 200, {"id": m.group(1), "kind": "img_gen", "status": "cancelled",
+                             "cancel_requested": True, "result": None,
+                             "error": {"code": "cancelled", "message": "job cancelled by client"}}
+            if running:
                 return 200, {"id": m.group(1), "status": "generating", "kind": "img_gen",
                              "preview": {"step": 1, "total_steps": 4, "pass": 1}}
             b = job["body"]
@@ -1944,10 +1953,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if not self.target:
+            # Browser-side fetches (e.g. the release check) bypass _proxy.
+            self.send_header("X-DNS-Prefetch-Control", "off")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; "
+                             "style-src 'self' 'unsafe-inline'; connect-src 'self' blob: data:; "
+                             "object-src 'none'; base-uri 'none'; form-action 'self'")
         self.end_headers()
         self.wfile.write(body)
 
     def _proxy(self, body):
+        if not self.target:
+            self._json(404, {"error": "No offline mock for this route"})
+            return
         t = urllib.parse.urlparse(self.target)
         try:
             conn = http.client.HTTPConnection(t.hostname, t.port or 80, timeout=600)
@@ -2010,6 +2029,8 @@ class Handler(BaseHTTPRequestHandler):
     @classmethod
     def _target_json(cls, path):
         """GET path from the console: (status, object), (0, None) when it does not answer."""
+        if not cls.target:
+            return 0, None
         t = urllib.parse.urlparse(cls.target)
         try:
             conn = http.client.HTTPConnection(t.hostname, t.port or 80, timeout=10)
@@ -2029,7 +2050,8 @@ class Handler(BaseHTTPRequestHandler):
         return ["mock_%03d.png" % i for i in range(40)]
 
     def _file(self, path, ctype):
-        data = open(path, "rb").read()
+        with open(path, "rb") as stream:
+            data = stream.read()
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -2112,7 +2134,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.storage is not None and self._storage(body):
             return
         if self.models is not None and self.path.split("?")[0] == APP + "info":
-            src = open(VERSION_HPP, encoding="utf-8").read()
+            with open(VERSION_HPP, encoding="utf-8") as source:
+                src = source.read()
             version = re.search(r'PS5SD_VERSION "([^"]*)"', src).group(1)
             self._json(200, {"name": "PS5SD", "version": version, "sd_cpp": {"version": "mock", "commit": "mock"}})
             return
@@ -2126,14 +2149,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(503, {"error": "no model is loaded; pick or download one in the web UI, tab Models",
                                  "standby": True})
                 return
-        doc = re.match(r"^/ps5sd/v1/app/docs/(MODELS|API)\.md$", self.path)
+        doc = re.fullmatch(r"/ps5sd/v1/app/docs/((?:MODELS|API|KLEIN-PERF|PKG-LIBRARY)\.md|openapi\.json)",
+                           self.path.split("?", 1)[0])
         if self.models is not None and self.command == "GET" and doc:
-            data = open(os.path.join(DOCS, doc.group(1) + ".md"), "rb").read()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/markdown; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            name = doc.group(1)
+            if name == "openapi.json":
+                self._file(os.path.join(HERE, "..", "ps5", "app", name), "application/json")
+            else:
+                self._file(os.path.join(DOCS, name), "text/markdown; charset=utf-8")
             return
         if self.models is not None and re.match(r"^/ps5sd/v1/app/(models|presets)(/|\?|$)", self.path):
             res = self.models.handle(self.command, self.path, body)
@@ -2163,6 +2186,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--offline", action="store_true",
+                    help="serve local fixtures only, never proxy an unmatched request or fetch console state")
     ap.add_argument("--target", default="http://10.0.0.101:7860")
     ap.add_argument("--mock-downloads", action="store_true",
                     help="answer catalog, downloads and Hugging Face search here (simulated)")
@@ -2191,7 +2216,11 @@ if __name__ == "__main__":
                     help="start without a model, as sd-server --standby does; implies --mock-downloads")
     a = ap.parse_args()
     a.mock_downloads = a.mock_downloads or a.mock_standby
-    Handler.target = a.target
+    Handler.target = None if a.offline else a.target
+    if a.offline:
+        a.mock_downloads = a.mock_storage = a.mock_generate = True
+        if a.mock_gallery is None:
+            a.mock_gallery = 0
     Handler.read_only = a.read_only
     if a.mock_gallery is not None:
         Handler.gallery = MockGallery(max(0, a.mock_gallery), not a.no_favourites)
@@ -2213,6 +2242,6 @@ if __name__ == "__main__":
     if a.mock_standby:
         Handler.models.standby = True
         Handler.models.active = Handler.models.loaded = ""
-    print("serving %s on http://127.0.0.1:%d -> %s%s" % (SRC, a.port, a.target,
+    print("serving %s on http://127.0.0.1:%d -> %s%s" % (SRC, a.port, Handler.target or "offline",
                                                       (" (mock downloads)" if a.mock_downloads else "") + (" (mock models)" if Handler.models else "") + (" (mock storage)" if Handler.storage else "") + (" (mock gallery)" if Handler.gallery else "")))
     ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()

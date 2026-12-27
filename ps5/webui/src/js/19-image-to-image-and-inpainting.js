@@ -366,6 +366,7 @@
           ($('hr-on').checked ? ' The hires fix is not used with a start image.' : ''));
     }
     summary();
+    if (st.mode === 'edit') scheduleFit();  // decoding or dropping either picture
   }
 
   // ---- the guide image (ControlNet): its edges or pose steer the layout of the new image
@@ -382,6 +383,7 @@
     }
     text($('cn-hint'), 'The new image follows the guide\'s layout: its edges with Canny on, the image itself with it off (a pose skeleton or a depth map, for a ControlNet that takes them). 0.5 is loose, 1 close.');
     summary();
+    if (st.mode === 'guide') scheduleFit();
   }
 
   // The size of the form stays as it is; the guide is scaled to it when the image is made.

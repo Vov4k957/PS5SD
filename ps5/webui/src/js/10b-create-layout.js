@@ -11,6 +11,7 @@
     st.mode = name;
     drawMode();
     summary();
+    scheduleFit();
   }
 
   // The mode the page can show: a video model has only Video; a guide needs a ControlNet.

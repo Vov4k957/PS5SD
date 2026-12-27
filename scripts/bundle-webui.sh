@@ -17,10 +17,14 @@ out=${1:-}
 
 bundle() {
     awk -v src="$src" '
+        { sub(/\r$/, "") }
         /^@@include / {
             file = src "/" substr($0, 11)
             if ((getline line < file) <= 0) { print "bundle-webui: no such file: " file > "/dev/stderr"; exit 1 }
-            do print line; while ((getline line < file) > 0)
+            do {
+                sub(/\r$/, "", line)
+                print line
+            } while ((getline line < file) > 0)
             close(file)
             next
         }

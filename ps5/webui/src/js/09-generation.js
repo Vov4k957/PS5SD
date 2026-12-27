@@ -205,6 +205,21 @@
     pollLater(Math.max(0, 700 - (new Date().getTime() - st.polledAt)));
   }
 
+  // A cancellation can lose the race with a completed image or video.
+  // The cancel endpoint returns the same final result as the job poll.
+  function showJobResult(data) {
+    if (data.result && data.result.b64_json && /^video\//.test(data.result.mime_type || '')) {
+      succeedVideo(data.result.b64_json, data.result.mime_type, st.seed);
+      return;
+    }
+    if (data.kind === 'vid_gen') { fail('The job finished without a video.'); return; }
+    var images = data.result && data.result.images;
+    var list = [];
+    for (var i = 0; images && i < images.length; i++) if (images[i] && images[i].b64_json) list.push(images[i].b64_json);
+    if (list.length) succeed(list, st.seed);
+    else fail('The job finished without an image.');
+  }
+
   function pollJob() {
     var token = st.token;
     var job = st.job;
@@ -239,16 +254,7 @@
 
       if (data.status === 'completed') {
         if (served) { finishServerRun(data, 'completed'); return; }
-        if (data.result && data.result.b64_json && /^video\//.test(data.result.mime_type || '')) {
-          succeedVideo(data.result.b64_json, data.result.mime_type, st.seed);
-          return;
-        }
-        if (data.kind === 'vid_gen') { fail('The job finished without a video.'); return; }
-        var images = data.result && data.result.images;
-        var list = [];
-        for (var i = 0; images && i < images.length; i++) if (images[i] && images[i].b64_json) list.push(images[i].b64_json);
-        if (list.length) succeed(list, st.seed);
-        else fail('The job finished without an image.');
+        showJobResult(data);
         return;
       }
       if (data.status === 'failed' || data.status === 'cancelled') {
@@ -426,10 +432,12 @@
     if (!st.busy) return;
     var job = st.job;
     if (st.run && st.run.server && job) {
+      var runToken = st.token;
       st.run.cancelling = true;
       st.run.userCancel = true;
       status('Cancelling…');
       req('POST', '/sdcpp/v1/jobs/' + job + '/cancel', {}, function (code) {
+        if (runToken !== st.token) return;
         if (code === 200 || code === 202) return;
         if (st.run) st.run.cancelling = false;
         status('Could not cancel it. The run goes on.', true);
@@ -441,12 +449,16 @@
     end();
     text($('sub'), '');
     if (queued) {
+      var cancelToken = st.token;
       status('Cancelling…');
-      req('POST', '/sdcpp/v1/jobs/' + job + '/cancel', {}, function (code) {
-        if (code === 200) status('Cancelled.');
+      req('POST', '/sdcpp/v1/jobs/' + job + '/cancel', {}, function (code, data) {
+        setTimeout(refreshGallery, 2000);
+        if (cancelToken !== st.token) return;
+        if (code === 200 && data && data.status === 'completed') showJobResult(data);
+        else if (code === 200 && data && data.status === 'failed') fail(errMessage(data) || 'Generation failed.');
+        else if (code === 200) status('Cancelled.');
         else if (code === 202) status('Stopped. The server ends this job after its current step.');
         else status('Stopped waiting. The server finishes this image; it will appear in the gallery.');
-        setTimeout(refreshGallery, 2000);
       });
     } else {
       status('Stopped waiting. The server finishes this image.');
