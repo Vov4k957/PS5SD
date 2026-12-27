@@ -35,7 +35,8 @@ class Recording(unittest.TestCase):
         (self.root / name).write_bytes(raw)
         return hashlib.sha256(raw).hexdigest().upper()
 
-    def recording(self, scenario="edit", change=None, same=False, option=None, warmup=None, fields=None):
+    def recording(self, scenario="edit", change=None, same=False, option=None, warmup=None, fields=None,
+                  lora_count=0):
         option = option or ("PS5SD_PHOTO_CACHE" if scenario == "edit" else "PS5SD_LOAD_WAKE")
         request = dict(prompt="new instruction", width=4, height=3, seed=5)
         if scenario == "edit":
@@ -58,7 +59,7 @@ class Recording(unittest.TestCase):
                          family="FLUX.2 Klein 9B", package_sha256="A"*64, preset_sha256="B"*64,
                          stored_type="BF16", encoder_type="Q8_0", klein_9b_components=True, steps_truncated=False,
                          options={"PS5SD_PKG_ONLY": 1, option: int(arm == "B")},
-                         input=dict(width=4, height=3, steps=4, seed=5, batch=1, loras=0,
+                         input=dict(width=4, height=3, steps=4, seed=5, batch=1, loras=lora_count,
                                     references=int(scenario == "edit"), init_image=False,
                                     hires=False, sampler=0, scheduler=0),
                          counters=dict(attempts=1, apr_wait_errors=0, apr_fallbacks=0,
@@ -74,6 +75,10 @@ class Recording(unittest.TestCase):
                     p["counters"].update(apr_resolves=3 - int(arm == "B"), apr_reuses=2,
                                          apr_page_checks=2, apr_delivered_bytes=8192)
                     p["load_counters"] = {"apr_resolves": 2}
+                if option == "PS5SD_APR_CACHE_MIB":
+                    p["options"][option] = 8 if arm == "B" else 0
+                    p["counters"].update(apr_bytes=(1 if arm == "B" else 2) * 16384,
+                                         apr_page_checks=2, apr_delivered_bytes=8192)
                 if option == "PS5SD_KLEIN_ROWS":
                     p["options"]["PS5SD_STREAM_EMBED"] = 1
                     p["counters"].update(te_unique_rows=3, te_read_ranges=3 - int(arm == "B"),
@@ -84,7 +89,12 @@ class Recording(unittest.TestCase):
                     change(item, p, i)
                 self.save(job, item)
             pairs.append(pair)
-        self.save("recording", dict(scenario=scenario, option=option, pairs=pairs, preset="FLUX.2 Klein 9B BF16"))
+        spec = dict(scenario=scenario, option=option, pairs=pairs, preset="FLUX.2 Klein 9B BF16")
+        if lora_count:
+            spec["lora_count"] = lora_count
+        if option == "PS5SD_APR_CACHE_MIB":
+            spec["cache_mib"] = 8
+        self.save("recording", spec)
         return self.root / "recording"
 
     def test_metadata_can_differ(self):
@@ -190,6 +200,25 @@ class Recording(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     perf.compare(self.recording(change=change, option=flag))
 
+    def test_retained_window_needs_fewer_reads_not_less_validation(self):
+        flag = "PS5SD_APR_CACHE_MIB"
+        for scenario in ("cold", "warm", "edit"):
+            result = perf.compare(self.recording(scenario, option=flag))
+            self.assertTrue(result["accepted"])
+            self.assertEqual(result["option_value"], 8)
+        for changes in (dict(apr_bytes=32768), dict(apr_bytes=49152),
+                        dict(apr_page_checks=1), dict(apr_delivered_bytes=1)):
+            def changed(j, p, i):
+                p["counters"].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                perf.compare(self.recording(change=changed, option=flag))
+        path = self.recording(option=flag)
+        spec = json.loads(path.read_bytes())
+        for size in (None, True, 0, 1, 7, 8.0, 15, 16, 136):
+            self.save("recording", dict(spec, cache_mib=size))
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                perf.compare(path)
+
     def test_idle_only_win_and_zero_usage(self):
         def idle(j, p, i):
             p.update(job_us=100, ready_to_job_us=5)
@@ -232,6 +261,75 @@ class Recording(unittest.TestCase):
                 perf.compare(self.recording("cold", fields=values))
         valid = dict(batch_count=1, repeat=1, hires={"enabled": False})
         self.assertTrue(perf.compare(self.recording(fields=valid))["accepted"])
+
+    def test_base_profile_checks_native_lora_in_job_and_warmup(self):
+        for key in ("lora", "loras"):
+            adapter = {key: [dict(path="styles/test.safetensors", multiplier=1)]}
+            for where in ("fields", "warmup"):
+                with self.subTest(key=key, where=where), self.assertRaises(ValueError):
+                    perf.compare(self.recording("warm", **{where: adapter}))
+
+    def test_separate_packaged_adapter_series(self):
+        adapters = [dict(path="styles/test.safetensors", multiplier=1)]
+        for scenario in ("cold", "warm", "edit"):
+            with self.subTest(scenario=scenario):
+                path = self.recording(scenario, fields=dict(lora=adapters), lora_count=1)
+                result = perf.compare(path)
+                self.assertTrue(result["accepted"] and result["pixels_identical"])
+                self.assertEqual(result["lora_count"], 1)
+                self.assertFalse(result["primary_profile"])
+                self.assertNotIn("test.safetensors", json.dumps(result))
+        self.assertEqual(perf.compare(self.recording())["lora_count"], 0)
+
+    def test_packaged_adapter_series_must_match(self):
+        one = dict(path="styles/test.safetensors", multiplier=1)
+        fields = dict(lora=[one])
+        for bad in ([], [dict(one, multiplier=0.5)], [dict(one, path="other.safetensors")]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                perf.compare(self.recording(fields=fields, warmup=dict(lora=bad), lora_count=1))
+        with self.assertRaises(ValueError):
+            perf.compare(self.recording("cold", fields=fields, lora_count=1,
+                                        change=lambda j, p, i: p["input"].update(loras=0)))
+        with self.assertRaises(ValueError):
+            perf.compare(self.recording("cold", fields=dict(lora=[one, one]), lora_count=2))
+        with self.assertRaises(ValueError):
+            perf.compare(self.recording("cold", fields=fields, lora_count=1, option="PS5SD_KLEIN_CONDITION"))
+
+    def test_adapter_shape_and_numeric_limits(self):
+        item = dict(path="style/тест.safetensors")
+        self.assertEqual(perf.adapter_settings(dict(lora=[item])), ((item["path"], 1),))
+        for bad in (None, {}, "test", [item, item], [dict(item, unrelated=True)],
+                    [dict(path="dir/../x")], [dict(path="/x")], [dict(path="a\\b")],
+                    [dict(path="name\0suffix")], [dict(path="")], [dict(path="sub//name")]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                perf.adapter_settings(dict(lora=bad))
+        for scale in (True, None, "1", 0, float("nan"), float("inf"), -1e39, 1e-49):
+            with self.subTest(scale=scale), self.assertRaises(ValueError):
+                perf.adapter_settings(dict(lora=[dict(item, multiplier=scale)]))
+        path = self.recording()
+        spec = json.loads(path.read_bytes())
+        for count in (False, 0.0, -1, "0"):
+            self.save("recording", dict(spec, lora_count=count))
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                perf.compare(path)
+
+    def test_different_adapters_between_pairs_cannot_be_pooled(self):
+        fields = dict(lora=[dict(path="one.safetensors", multiplier=1)])
+        path = self.recording("cold", fields=fields, lora_count=1)
+        changed = json.loads((self.root / "request").read_bytes())
+        changed["lora"][0]["multiplier"] = 0.75
+        digest = self.save("other", changed)
+        spec = json.loads(path.read_bytes())
+        for arm in "AB":
+            item = spec["pairs"][2][arm]
+            item["request"] = "other"
+            job = json.loads((self.root / item["job"]).read_bytes())
+            job["performance"]["request_sha256"] = digest
+            self.save(item["job"], job)
+        self.save("recording", spec)
+        with self.assertRaises(ValueError):
+            perf.compare(path)
+
 
     def test_invalid_preset_label(self):
         path = self.recording()

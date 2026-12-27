@@ -35,12 +35,13 @@ the PS5 model, console software, package identity and cooling conditions with th
 recordings. Keep preview and concurrent work the same. Change one option at a time.
 New switches default to off. Remove a line or set it to 0 and restart to revert it.
 
-| Switch set to 1 | Work attempted | Evidence in a finished image job |
+| Option for B (1 unless noted) | Work attempted | Evidence in a finished image job |
 | --- | --- | --- |
 | PS5SD_GGUF_BUFFERED | Consume short GGUF metadata values in the existing stream buffer during cold discovery | load_counters.gguf_buffered_skips |
 | PS5SD_LOAD_WAKE | Join silent reloads directly and wake the progress thread as soon as the last reader finishes | load_wake_groups |
 | PS5SD_APR_SEGMENT | Reuse a reader, merge adjacent pages for this load, start the next missing disk span during the current graph segment | apr_hint_hits |
 | PS5SD_APR_REUSE_ID | Keep a resolved file ID and size with the pooled segment reader for the identical mounted path | apr_id_reuses |
+| PS5SD_APR_CACHE_MIB | Retain verified package windows in 8 MiB slots, 8 to 128 MiB total | apr_cache_hits and lower apr_bytes |
 | PS5SD_PHASE_MEMORY | Prefer eviction outside this graph and farthest next use, including the next denoising pass. Release idle caches under pressure | evicted_blocks |
 | PS5SD_APR_UMA_SMALL | Reuse the coherent mapping path for small, plain, byte-identical tensors. Keep PS5SD_APR_UMA=1 in both arms | uma_small_bytes |
 | PS5SD_KLEIN_ROWS | Group adjacent row misses and keep 256 unconverted Q8_0 rows in the encoder. Keep PS5SD_STREAM_EMBED=1 in both arms | te_rows_avoided |
@@ -80,6 +81,17 @@ apr_resolves, apr_id_reuses, apr_resolve_us, apr_page_checks and apr_verify_us.
 The comparison requires the same delivered bytes and page checks. The number
 of avoided resolutions must match the new counter. No extra data cache is
 allocated.
+
+For PS5SD_APR_CACHE_MIB use 0 in A. Set the size in B and include it as
+`"cache_mib": 8` (or another multiple of 8 up to 128) in the recording.
+This cache is off by default. Fractional, out-of-range and malformed sizes
+leave it disabled. It competes for memory with the model.
+It can serve the first window on reopening the same immutable package file.
+A matching hint needs no new transfer. Demand still verifies the first page
+against the newly opened descriptor, including a cache hit. After a trim or
+eviction the next demand goes through the reader again. Require the same
+delivered bytes and page checks, at least one hit, and fewer APR bytes
+in each pair. A streaming workload can have no useful reuse.
 
 For the Qwen3-8B row path, each original Q8_0 row occupies 4352 bytes. The
 256-slot cache protects rows requested by this prompt before reading new ones.
@@ -137,9 +149,21 @@ Keep these fingerprints private along with the requests.
 
 For each scenario collect five pairs with alternating AB and BA order, the same
 nonnegative seed, explicit dimensions, one PNG and the same request within each
-pair. Use one console, one package and one preset throughout. The acceptance series
-uses the base model without LoRAs or a hires pass. Keep the immediately preceding
-request as previous_request for each warm or edit observation.
+pair. Use one console, one package and one preset throughout. Keep the immediately
+preceding request as previous_request for each warm or edit observation.
+The base recording uses no LoRAs or hires pass.
+
+To measure a packaged preset with LoRAs separately, add `"lora_count": 1` to the
+recording below, adjusting the count for the number of enabled adapters. Use the
+ordinary native API for this benchmark. Include the same ordered `lora` array
+in every request and warm-up, for example
+`"lora": [{"path": "styles/example.safetensors", "multiplier": 1}]`.
+Use distinct relative paths, finite nonzero strengths and no extra adapter fields.
+The report must confirm the count. Changing a path or strength across pairs
+invalidates the series. The result gives only the count and sets
+`primary_profile: false`. Evaluate this series separately from base timings.
+Disk conditioning reuse is excluded. A reserved Desktop visit takes its adapters
+from the selected preset and does not accept a client-supplied list or fixed seed.
 
 This excerpt shows one pair. Add the other four pairs from distinct jobs, using
 BA, AB, BA, AB in this example. Paths are relative to the recording file. Keep
@@ -171,8 +195,9 @@ end marker. The reported job duration must be positive. Startup time, time spent
 waiting for the client and job time must add up to elapsed process time. Outer
 stage durations, when present, must sum to job time. Sampling intervals must
 fit within that time. Use JSON integers for dimensions and image counts. Neither
-the warm-up nor the measured request can use an init image, mask, control image,
-LoRA or high-resolution pass. Each candidate job must have exercised the selected path.
+the warm-up nor the measured request can use an init image, mask, control image
+or high-resolution pass. Both must match the declared LoRA configuration.
+Each candidate job must have exercised the selected path.
 A retry, fallback or unequal pixels invalidates the run. Acceptance requires at least
 four wins, lower median time and median paired savings greater than the baseline
 median absolute deviation. The same win and noise checks exclude client delay.

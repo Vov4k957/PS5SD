@@ -189,5 +189,48 @@ int main(int argc, char** argv) {
     assert(!demand(text, page) && count(perf::apr_page_checks) == checked + 1);
     assert(!allocated && !in_flight && count(perf::apr_fallbacks) == 2);
     assert(count(perf::apr_resolves) == resolves && sizes == resolves);
+    // The first window of a repeated open can already be in the optional
+    // immutable package cache. A hint must neither duplicate nor consume it.
+    corrupt = false;
+    // A malformed budget must not reserve memory from the model's pool.
+    for (const char* value : {"8MB", "9", "129", "16.0", "9999999999999999999999", "-8"}) {
+        assert(::setenv("PS5SD_APR_CACHE_MIB", value, 1) == 0);
+        const auto initial = waits;
+        assert(demand(text, 3 * page) && demand(text, 3 * page));
+        assert(waits == initial + 2 && count(perf::apr_cache_hits) == 0);
+        assert(ps5sd_weights_trim(false) && !allocated);
+    }
+    assert(::setenv("PS5SD_APR_CACHE_MIB", "8", 1) == 0);
+    const auto at = 3 * page;
+    const auto start = waits;
+    assert(demand(text, at) && waits == start + 1);
+    const auto verified = count(perf::apr_page_checks);
+    const auto discarded = count(perf::apr_discard_bytes);
+    const auto delivered = count(perf::apr_delivered_bytes);
+    const auto transferred = count(perf::apr_bytes);
+    assert(demand(text, at) && waits == start + 1);
+    ps5sd_weights_hint(11, text, at, page);
+    assert(!in_flight && demand(text, at));
+    ps5sd_weights_end(11);
+    assert(waits == start + 1 && count(perf::apr_cache_hits) == 2);
+    assert(count(perf::apr_page_checks) == verified + 2 && count(perf::apr_bytes) == transferred);
+    assert(count(perf::apr_delivered_bytes) == delivered + 74 && count(perf::apr_discard_bytes) == discarded);
+
+    // Check the bytes against the new descriptor, even on an exact cache hit.
+    auto* different = std::tmpfile();
+    assert(different && ::ftruncate(::fileno(different), length) == 0);
+    source = ::fileno(different);
+    assert(!demand(text, at) && waits == start + 1);
+    assert(count(perf::apr_page_checks) == verified + 3 && count(perf::apr_fallbacks) == 3);
+    assert(count(perf::apr_cache_hits) == 2 && !allocated);
+    source = ::fileno(file);
+    assert(std::fclose(different) == 0);
+
+    // A different path must miss. A pressure trim must evict the new entry.
+    expected_id = 1;
+    assert(demand(net, at) && waits == start + 2);
+    assert(ps5sd_weights_trim(false) && !allocated);
+    assert(demand(net, at) && waits == start + 3);
+    assert(ps5sd_weights_trim(false) && !allocated && !in_flight);
     assert(std::fclose(file) == 0);
 }

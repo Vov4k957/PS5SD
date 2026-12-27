@@ -141,6 +141,7 @@ EVIDENCE = {
     "PS5SD_GGUF_BUFFERED": "gguf_buffered_skips",
     "PS5SD_APR_SEGMENT": "apr_hint_hits",
     "PS5SD_APR_REUSE_ID": "apr_id_reuses",
+    "PS5SD_APR_CACHE_MIB": "apr_cache_hits",
     "PS5SD_APR_UMA_SMALL": "uma_small_bytes",
     "PS5SD_KLEIN_ROWS": "te_rows_avoided",
     "PS5SD_KLEIN_TE": "te_unused_layers",
@@ -180,11 +181,29 @@ def native_request(body):
     return (type(body.get("prompt")) is str and body["prompt"].strip() and
             all(type(body.get(k)) is int and body[k] > 0 for k in ("width", "height")) and
             all(type(body.get(k, 1)) is int and body.get(k, 1) == 1 for k in ("repeat", "batch_count")) and
-            not any(body.get(k) for k in ("init_image", "mask_image", "control_image", "loras")) and
+            not any(body.get(k) for k in ("init_image", "mask_image", "control_image")) and
             isinstance(hires, dict) and hires.get("enabled", False) is False)
 
 
-def observation(root, record, scenario):
+def adapter_settings(body):
+    # The native API uses singular "lora". Keep names private, even on errors.
+    items = body.get("lora", [])
+    require("loras" not in body and isinstance(items, list), "expected native lora array")
+    settings = {}
+    for item in items:
+        require(isinstance(item, dict) and set(item) <= {"path", "multiplier"}, "invalid LoRA entry")
+        name, scale = item.get("path"), item.get("multiplier", 1)
+        require(isinstance(name, str) and name not in settings and
+                not any(part in ("", ".", "..") for part in name.split("/")) and
+                not re.search(r"[\\:\x00-\x1f\x7f]", name), "expected distinct relative LoRA paths")
+        # No zero weights, non-finite numbers, boolean values or float32 overflow/underflow.
+        require(type(scale) in (int, float) and 1.1754943508222875e-38 <= abs(scale) <= 3.4028234663852886e38,
+                "invalid LoRA multiplier")
+        settings[name] = scale
+    return tuple(settings.items())
+
+
+def observation(root, record, scenario, lora_count=0):
     job = json_at(root, record["job"])
     require(job["kind"] == "img_gen" and job["status"] == "completed" and job["cancel_requested"] is False,
             "failed, incomplete or cancelled image")
@@ -220,7 +239,8 @@ def observation(root, record, scenario):
     refs = request.get("ref_images", [])
     require(isinstance(refs, list) and p["references"] == len(refs) <= 1 and
             all(isinstance(ref, str) and ref for ref in refs), "reference count mismatch")
-    require(p["loras"] == 0, "record the base preset without a LoRA")
+    adapters = adapter_settings(request)
+    require(p["loras"] == len(adapters) == lora_count, "LoRA count differs from recording or job")
     require((scenario == "edit") == (p["references"] > 0), "scenario mismatch")
     if scenario == "cold":
         require(perf["image_job"] == perf["load_index"] == 1,
@@ -236,6 +256,7 @@ def observation(root, record, scenario):
         require(native_request(prior) and prior["width"] == request["width"] and
                 prior["height"] == request["height"],
                 "warm-up must use one image at the same native size")
+        require(adapter_settings(prior) == adapters, "warm-up used different LoRA settings")
         require(prior["prompt"] != request["prompt"], "change the instruction after warm-up")
         if scenario == "warm":
             require(not prior.get("ref_images"), "use a text-only warm-up")
@@ -244,7 +265,7 @@ def observation(root, record, scenario):
                     prior.get("ref_image_args") == request.get("ref_image_args"),
                     "repeat the reference and preparation settings after warm-up")
         duration = perf["job_us"]
-    return duration, image, request, perf, job["id"], prior
+    return duration, image, request, perf, job["id"], prior, adapters
 
 
 def compare(path):
@@ -259,6 +280,14 @@ def compare(path):
     require(flag in EVIDENCE, "choose one measured switch")
     require(flag != "PS5SD_GGUF_BUFFERED" or scenario == "cold", "record header scans on cold startup")
     require(flag != "PS5SD_PHOTO_CACHE" or scenario == "edit", "photo cache requires a repeated edit")
+    option_value = 1
+    if flag == "PS5SD_APR_CACHE_MIB":
+        option_value = spec.get("cache_mib")
+        require(type(option_value) is int and option_value in range(8, 129, 8),
+                "expected cache_mib in 8 MiB increments from 8 through 128")
+    lora_count = spec.get("lora_count", 0)
+    require(type(lora_count) is int and lora_count >= 0, "expected a nonnegative integer lora_count")
+    require(not lora_count or flag != "PS5SD_KLEIN_CONDITION", "conditioning reuse requires a base recording")
     times = {"A": [], "B": []}
     metrics = {arm: collections.defaultdict(list) for arm in "AB"}
     signatures, models, seen = set(), set(), set()
@@ -268,8 +297,8 @@ def compare(path):
         order = pair["order"]
         require(order in ("AB", "BA") and order != last_order, "alternate AB and BA")
         last_order = order
-        ta, pa, ra, a, id_a, prev_a = observation(root, pair["A"], scenario)
-        tb, pb, rb, b, id_b, prev_b = observation(root, pair["B"], scenario)
+        ta, pa, ra, a, id_a, prev_a, adapters = observation(root, pair["A"], scenario, lora_count)
+        tb, pb, rb, b, id_b, prev_b, _ = observation(root, pair["B"], scenario, lora_count)
         require(a["request_sha256"] == b["request_sha256"] and ra == rb and a["input"] == b["input"],
                 f"pair {i} has different request bytes or generation settings")
         require(prev_a == prev_b and a["image_job"] == b["image_job"] and a["load_index"] == b["load_index"] and
@@ -301,21 +330,24 @@ def compare(path):
                     "inconsistent GGUF skip counts")
             require(not any(job["counters"].get("gguf_scans") for job in (a, b)),
                     "header discovery continued during the image job")
-        if flag == "PS5SD_APR_REUSE_ID":
-            # Compare identical demand work. A gain caused by skipping validation
-            # or by doing fewer disk loads is not evidence of faster resolution.
+        if flag in ("PS5SD_APR_REUSE_ID", "PS5SD_APR_CACHE_MIB"):
+            # Never score a gain achieved by delivering less data or skipping verification.
             def total(job, name):
                 load = job.get("load_counters", {}).get(name, 0) if scenario == "cold" else 0
                 return job["counters"][name] + load
-            for job in (a, b):
-                require(job["options"].get("PS5SD_APR_SEGMENT") == 1, "ID reuse requires the segment reader")
-                require(total(job, "apr_id_reuses") <= total(job, "apr_reuses"), "more ID hits than reader hits")
-            saved = total(b, "apr_id_reuses")
-            require(total(a, "apr_id_reuses") == 0 and
-                    total(a, "apr_resolves") == total(b, "apr_resolves") + saved,
-                    "inconsistent APR resolution counts")
             for key in ("apr_page_checks", "apr_delivered_bytes"):
                 require(total(a, key) == total(b, key) > 0, f"pair {i} has different or absent {key}")
+            if flag == "PS5SD_APR_CACHE_MIB":
+                require(total(a, "apr_cache_hits") == 0 and total(b, "apr_bytes") < total(a, "apr_bytes"),
+                        "the cache must reduce APR transfers against an uncached baseline")
+            else:
+                for job in (a, b):
+                    require(job["options"].get("PS5SD_APR_SEGMENT") == 1, "ID reuse requires the segment reader")
+                    require(total(job, "apr_id_reuses") <= total(job, "apr_reuses"), "more ID hits than reader hits")
+                saved = total(b, "apr_id_reuses")
+                require(total(a, "apr_id_reuses") == 0 and
+                        total(a, "apr_resolves") == total(b, "apr_resolves") + saved,
+                        "inconsistent APR resolution counts")
         if flag == "PS5SD_KLEIN_ROWS":
             for job in (a, b):
                 c = job["counters"]
@@ -330,7 +362,8 @@ def compare(path):
             exercised += b.get("load_counters", {}).get(EVIDENCE[flag], 0)
         evidence.append(exercised)
         opts_a, opts_b = dict(a["options"]), dict(b["options"])
-        require(opts_a.pop(flag, 0) == 0 and opts_b.pop(flag, 0) == 1, "expected option off in A, on in B")
+        require(opts_a.pop(flag, 0) == 0 and opts_b.pop(flag, 0) == option_value,
+                "expected option off in A, configured value in B")
         require(opts_a == opts_b and (baseline is None or opts_a == baseline), "other options differ")
         baseline = opts_a
         times["A"].append(ta)
@@ -340,7 +373,7 @@ def compare(path):
         idle = a["ready_to_job_us"] - b["ready_to_job_us"] if scenario == "cold" else 0
         active_gains.append(ta - tb - idle)
         signatures.add((a["input"]["width"], a["input"]["height"], a["input"]["steps"],
-                        a["input"]["sampler"], a["input"]["scheduler"]))
+                        a["input"]["sampler"], a["input"]["scheduler"], adapters))
     require(len(models) == 1, "preset, executable, package or fixed settings changed")
     family, preset_sha, package_sha, stored, encoder, components = next(iter(models))
     require(stored and encoder, "missing denoiser or encoder type")
@@ -354,7 +387,7 @@ def compare(path):
     if flag == "PS5SD_KLEIN_ROWS":
         require(encoder == "Q8_0", "expected Q8_0 text encoder")
     require(family.lower() in spec["preset"].lower(), "the recording is from a different Klein family")
-    require(len(signatures) == 1, "record each size and sampler separately")
+    require(len(signatures) == 1, "record each size, sampler and LoRA configuration separately")
     a, b = (statistics.median(times[arm]) for arm in "AB")
     gain = statistics.median(gains)
     noise = statistics.median([abs(x - a) for x in times["A"]])
@@ -368,11 +401,13 @@ def compare(path):
                 series[key].extend([0] * (5 - len(series[key])))
     medians = {arm: {k: statistics.median(values) for k, values in series.items() if len(values) == 5}
                for arm, series in metrics.items()}
-    return dict(preset=spec["preset"], scenario=scenario, option=flag, median_a_us=a, median_b_us=b,
+    return dict(preset=spec["preset"], scenario=scenario, option=flag, option_value=option_value,
+                median_a_us=a, median_b_us=b,
                 median_paired_gain_us=gain, baseline_mad_us=noise, wins=wins, pixels_identical=True,
                 family=family, preset_sha256=preset_sha, package_sha256=package_sha,
                 stored_type=stored, encoder_type=encoder, klein_9b_components=components,
-                primary_profile=components and primary_weights and encoder == "Q8_0",
+                lora_count=lora_count,
+                primary_profile=not lora_count and components and primary_weights and encoder == "Q8_0",
                 medians=medians,
                 exercised_by=EVIDENCE[flag], counts=evidence,
                 active_gain_us=statistics.median(active_gains),

@@ -2,6 +2,7 @@
 // APR ABI and memory helpers adapted from cobanov/PS5LM, 95dc512,
 // patches/0041-ps5-apr-prefetch.patch. Benchmark and packaged weight reader.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <string>
+#include <string_view>
 #include <mutex>
 #include <new>
 #include <memory>
@@ -215,6 +217,15 @@ void ps5sd_apr_test(const char * path) {
 // exposed to APR. Tensor offsets and destinations can have arbitrary alignment.
 namespace {
 std::atomic<bool> apr_wait_failed{false};
+unsigned cache_limit() {
+    const char* setting = std::getenv("PS5SD_APR_CACHE_MIB");
+    if (!setting) return 0;
+    const auto* end = setting + std::strlen(setting);
+    unsigned mib = 0;
+    const auto parsed = std::from_chars(setting, end, mib);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || mib > 128 || mib % 8) return 0;
+    return mib / 8;
+}
 // Only immutable /app0 content is eligible. Keep a bounded LRU of aligned blocks
 // across loader instances, opt-in on machines with enough headroom.
 struct Retained {
@@ -239,7 +250,7 @@ struct Retained {
         return released;
     }
 
-    bool access(unsigned limit, const std::string& path, uint64_t start, uint64_t bytes,
+    bool access(unsigned limit, std::string_view path, uint64_t start, uint64_t bytes,
                 uint8_t* data, bool save) {
         if (!limit || !bytes) return false;
         std::lock_guard<std::mutex> guard(mutex);
@@ -247,13 +258,16 @@ struct Retained {
         for (unsigned i = 0; i < limit; ++i) {
             auto& e = slots[i];
             if (e.data && e.start == start && e.bytes == bytes && e.path == path) {
+                // A hint only looks. The demand open checks the cache again
+                // under this lock, in case a trim or eviction intervened.
+                if (!data) return true;
                 if (!save) std::memcpy(data, e.data, bytes);
                 e.age = ++clock;
                 return true;
             }
             if (e.age < oldest->age) oldest = &e;
         }
-        if (!save) return false;
+        if (!save || !data) return false;
         if (!oldest->data) oldest->data = static_cast<uint8_t*>(std::malloc(Reader::block));
         if (!oldest->data) return false;
         oldest->path = path;
@@ -269,7 +283,7 @@ Retained retained;
 struct WeightWindow {
     std::string path;
     unsigned limit = 0, cached = 0;
-    bool ready = false;
+    bool ready = false, from_retained = false;
     Reader reader;
     uint64_t size = 0, start = 0, valid = 0, transferred = 0, delivered = 0;
     bool disabled = false;
@@ -283,7 +297,7 @@ struct WeightWindow {
     ~WeightWindow() { spare.release(); }
 
     void retire() {
-        if (used < valid) perf::add(perf::apr_discard_bytes, valid - used);
+        if (!from_retained && used < valid) perf::add(perf::apr_discard_bytes, valid - used);
         used = valid = 0;
     }
     // At most one command is in flight. Its command storage and destination
@@ -359,6 +373,7 @@ struct WeightWindow {
     bool accept(int fd, bool from_cache) {
         start = pending_start;
         valid = pending_len;
+        from_retained = from_cache;
         if (!verified) {
             // Includes an adopted hint. The descriptor belongs to the actual
             // demand open. Only use command storage after a successful wait.
@@ -408,7 +423,9 @@ struct WeightWindow {
         const auto span = plan.window(off, size, false);
         const auto len = span.end - span.at;
         if (!len) return false;
-        if (verified && retained.access(limit, path, span.at, len, reader.data.va, false)) {
+        // Even the first window can be retained. accept() still compares its
+        // first page with this open's descriptor before copying any weights.
+        if (retained.access(limit, path, span.at, len, reader.data.va, false)) {
             pending_start = span.at;
             pending_len = len;
             return accept(fd, true);
@@ -512,8 +529,7 @@ WeightWindow* acquire(const char* path, uint64_t expected, bool speculative) {
     w->start = w->transferred = w->delivered = 0;
     w->submitted = w->cached = w->hits = 0;
     w->verified = false;
-    const char* cache = std::getenv("PS5SD_APR_CACHE_MIB");
-    if (cache) w->limit = (unsigned)std::clamp(std::atoi(cache) / 8, 0, 16);
+    w->limit = cache_limit();
     const char* opt = std::getenv("PS5SD_APR_PREFETCH");
     w->prefetch = (!opt || std::strcmp(opt, "0")) && size > Reader::block &&
                   (w->spare.va || w->spare.alloc(Reader::block, 0, 0xf3));
@@ -546,6 +562,7 @@ void ps5sd_weights_plan(void* handle, ps5sd::WeightPlan&& plan) {
 
 extern "C" void ps5sd_weights_hint(uintptr_t owner, const char* path, uint64_t at, uint64_t bytes) {
     if (!perf::segment_reads() || !eligible(path) || !owner || !bytes || at % WeightWindow::page) return;
+    if (retained.access(cache_limit(), path, at, bytes, nullptr, false)) return;
     auto* w = acquire(path, 0, true);
     if (!w) return;
     if (w->prefetch) {
