@@ -222,18 +222,21 @@
         ],
         "operationId": "getAppDoc",
         "summary": "A user document",
-        "description": "`API.md` or `MODELS.md` as the title carries them, for the web UI's Help tab. Any other name is a 404.",
+        "description": "The packaged user guides and API description. Other names return 404.",
         "parameters": [
           {
             "name": "name",
             "in": "path",
             "required": true,
-            "description": "`API.md` or `MODELS.md`.",
+            "description": "Name of one of the packaged documents.",
             "schema": {
               "type": "string",
               "enum": [
                 "API.md",
-                "MODELS.md"
+                "MODELS.md",
+                "KLEIN-PERF.md",
+                "PKG-LIBRARY.md",
+                "openapi.json"
               ]
             }
           }
@@ -242,6 +245,9 @@
           "200": {
             "description": "The document.",
             "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              },
               "text/markdown": {
                 "schema": {
                   "type": "string"
@@ -1647,7 +1653,33 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ImgGenRequest"
+                "type": "object",
+                "properties": {
+                  "width": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "height": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "reference_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "reference_pixels": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "ref_images": {
+                    "type": "array"
+                  },
+                  "lora": {
+                    "type": "array"
+                  }
+                },
+                "additionalProperties": true,
+                "description": "The same fields as an image or video request, or just its dimensions and optional memory hints. No image upload is necessary."
               }
             }
           },
@@ -1685,6 +1717,69 @@
                     },
                     "frames": {
                       "type": "integer"
+                    },
+                    "references": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "reference_pixels": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "init_image": {
+                      "type": "boolean"
+                    },
+                    "disk_residency": {
+                      "type": "boolean"
+                    },
+                    "family_limit_applicable": {
+                      "type": "boolean"
+                    },
+                    "requested_type": {
+                      "type": "string"
+                    },
+                    "all_packaged": {
+                      "type": "boolean"
+                    },
+                    "memory": {
+                      "type": "object",
+                      "properties": {
+                        "pool": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "free": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "largest": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "additionalProperties": true
+                    },
+                    "weights": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string"
+                          },
+                          "bytes": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "stored_type": {
+                            "type": "string"
+                          },
+                          "packaged": {
+                            "type": "boolean"
+                          }
+                        },
+                        "additionalProperties": true
+                      }
                     }
                   },
                   "additionalProperties": true
@@ -5711,7 +5806,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-PS5SD-Visit",
+            "in": "header",
+            "description": "Additional ownership check for writes during a reserved launch. Standard API authentication still applies.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ]
       }
     },
     "/sdcpp/v1/vid_gen": {
@@ -9326,6 +9433,11 @@
             "items": {
               "$ref": "#/components/schemas/ModelEntry"
             }
+          },
+          "chat_visit": {
+            "type": "string",
+            "pattern": "^[A-F0-9]{64}$",
+            "description": "Present for a reserved launch. SHA-256 of the one-use launch token."
           }
         },
         "additionalProperties": true
@@ -9577,6 +9689,151 @@
             "type": "object",
             "description": "While the job runs; `pass` says which image is being sampled (1 for the first).",
             "additionalProperties": true
+          },
+          "ps5sd_chat": {
+            "type": "object",
+            "properties": {
+              "operation": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "preset": {
+                "type": "string",
+                "minLength": 1
+              },
+              "request_sha256": {
+                "type": "string",
+                "pattern": "^[A-F0-9]{64}$"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "operation",
+              "preset",
+              "request_sha256"
+            ],
+            "description": "Receipt for the exact bytes of a one-image submission."
+          },
+          "performance": {
+            "type": "object",
+            "properties": {
+              "schema": {
+                "const": 1
+              },
+              "level": {
+                "enum": [
+                  1,
+                  2
+                ]
+              },
+              "image_job": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "job_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "process_elapsed_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "process_to_ready_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ready_to_job_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "discovery_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model_load_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "family": {
+                "type": "string"
+              },
+              "preset_sha256": {
+                "type": "string"
+              },
+              "package_sha256": {
+                "type": "string"
+              },
+              "request_sha256": {
+                "type": "string",
+                "description": "SHA-256 of the original img_gen HTTP body, in upper case."
+              },
+              "load_counters": {
+                "type": "object",
+                "description": "Nonzero counters from discovery and model loading, outside image job time.",
+                "additionalProperties": { "type": "integer", "minimum": 0 }
+              },
+              "previous_request_sha256": {
+                "type": "string",
+                "description": "Previous successful image request on this load. Empty if not confirmed."
+              },
+              "load_index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "stored_type": {
+                "type": "string"
+              },
+              "klein_9b_components": {
+                "type": "boolean",
+                "description": "Sealed FLUX.2 Klein 9B BF16, Qwen3 8B Q8_0 and FLUX.2 VAE tensor layouts match."
+              },
+              "encoder_type": {
+                "type": "string"
+              },
+              "input": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              },
+              "stages_us": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              },
+              "steps_us": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "maxItems": 256
+              },
+              "steps_truncated": {
+                "type": "boolean"
+              },
+              "memory": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              },
+              "stages": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              },
+              "counters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              },
+              "options": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": true,
+            "description": "Optional image job measurements. Timings inside other stages overlap. See KLEIN-PERF.md."
           }
         },
         "additionalProperties": true
@@ -9906,8 +10163,70 @@
             "type": "string",
             "maxLength": 8000,
             "description": "As `template`, for the negative prompt (`Negative Template: ...`, `ps5sd.negative_template`). Written whenever it is sent, an empty one as `\"\"`, so a reader can tell an empty negative prompt from no template information."
+          },
+          "ps5sd_chat": {
+            "type": "object",
+            "properties": {
+              "operation": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "preset": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "operation",
+              "preset"
+            ],
+            "description": "Only for the laptop owning this reserved Klein launch. One PNG and at most one ref_images item."
           }
         },
+          "if": {
+            "required": [
+              "ps5sd_chat"
+            ]
+          },
+          "then": {
+            "properties": {
+              "prompt": {
+                "minLength": 1,
+                "pattern": "\\S",
+                "not": {
+                  "pattern": "\\u0000"
+                }
+              },
+              "batch_count": {
+                "const": 1
+              },
+              "repeat": {
+                "const": 1
+              },
+              "output_format": {
+                "const": "png"
+              },
+              "ref_images": {
+                "minItems": 1,
+                "maxItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "ps5sd_photo": false,
+              "edit_id": false,
+              "mask": false,
+              "mask_id": false,
+              "mask_path": false,
+              "protect_id": false,
+              "mask_image": false,
+              "ip_adapter_image": false,
+              "control_image": false,
+              "init_image": false
+            }
+          },
         "additionalProperties": true
       },
       "VidGenRequest": {

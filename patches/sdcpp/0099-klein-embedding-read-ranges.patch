@@ -1,0 +1,25 @@
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index d6b6934..3e1d05f 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -2551,7 +2551,9 @@ namespace LLM {
+                     int fd;
+                     ~File() { if (fd >= 0) ::close(fd); }
+                 } file{-1};
++                uint64_t ranges = 0;
+                 auto read_rows = [&](int32_t token, uint8_t* dst, size_t bytes) {
++                    ++ranges;
+                     if (file.fd < 0) file.fd = ::open(config.rows_path.c_str(), O_RDONLY);
+                     if (file.fd < 0) throw std::runtime_error("cannot open token table");
+                     const uint64_t off = config.rows_offset + stride * (uint64_t)token;
+@@ -2573,6 +2575,10 @@ namespace LLM {
+                 }
+                 ps5sd::perf::add(ps5sd::perf::te_unique_rows, slots.size());
+                 ps5sd::perf::add(ps5sd::perf::te_row_hits, hits);
++                ps5sd::perf::add(ps5sd::perf::te_read_ranges, ranges);
++                if (ranges <= slots.size()) {
++                    ps5sd::perf::add(ps5sd::perf::te_rows_avoided, slots.size() - ranges);
++                }
+                 auto* rows = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_Q8_0, config.hidden_size, slots.size());
+                 set_backend_tensor_data(rows, compact_table.data());
+                 set_backend_tensor_data(ids, compact_ids.data());

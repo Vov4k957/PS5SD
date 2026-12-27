@@ -28,3 +28,6 @@ Use /data/PS5SD/env.txt and restart between runs. Keep the preset, seed, resolut
 - PS5SD_STREAM_EMBED=1 is for packaged Qwen3 4096-wide Q8_0 token tables in GGUF for conditioning only. It gathers distinct token rows by pread and uses a compact get_rows table. Do not enable for tied output heads, embedding LoRAs or text generation. Verify APRLOAD token rows in the log. Disable on errors or quality changes.
 
 All options except prefetch default off. PS5SD_APR=0 disables the APR reader, not the independent encoder and Vulkan controls.
+
+For per-image counters, missing-segment hints, wait failures and a map of the
+actual weight reads, see [Klein measurements](KLEIN-PERF.md).

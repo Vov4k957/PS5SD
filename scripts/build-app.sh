@@ -124,6 +124,19 @@ EOF
 fi
 
 # ---- the PS5 changes ----------------------------------------------------------
+# Windows can check out a patch with CRLF even when every pinned source
+# blob has LF. Normalize only that transport newline. A patch with an LF
+# header may deliberately contain CR in its hunks, so leave it unchanged.
+apply_title_patch() {
+    local repo=$1 file=$2 first
+    shift 2
+    if IFS= read -r first < "$file" && [[ $first == *$'\r' ]]; then
+        sed $'s/\r$//' "$file" | git -C "$repo" apply "$@" -
+    else
+        git -C "$repo" apply "$@" "$file"
+    fi
+}
+
 # patches/ggml onto the ggml submodule, patches/sdcpp onto stable-diffusion.cpp
 # (docs/PORTING.md says what each one does). Each series is checked as a whole,
 # since later patches touch the context of earlier ones (the server's 005x),
@@ -137,13 +150,13 @@ apply_series() { # apply_series <repo> <name> <patch>...
     [ $# -gt 0 ] || return 0
     local tmp p path paths=() patched current pinned
     tmp=$(mktemp -d)
-    for path in $(for p in "$@"; do git -C "$repo" apply --numstat "$p"; done | cut -f3 | sort -u); do
+    for path in $(for p in "$@"; do apply_title_patch "$repo" "$p" --numstat; done | cut -f3 | sort -u); do
         # git add needs each path on disk or in the index.
         if [ -e "$repo/$path" ] || git -C "$repo" cat-file -e "HEAD:$path" 2> /dev/null; then paths+=("$path"); fi
     done
     GIT_INDEX_FILE="$tmp/patched" git -C "$repo" read-tree HEAD
     for p in "$@"; do
-        GIT_INDEX_FILE="$tmp/patched" git -C "$repo" apply --cached "$p" ||
+        GIT_INDEX_FILE="$tmp/patched" apply_title_patch "$repo" "$p" --cached ||
             { echo "build-app: $name: $p does not apply to the pinned commit" >&2; exit 1; }
     done
     patched=$(GIT_INDEX_FILE="$tmp/patched" git -C "$repo" write-tree)
@@ -155,7 +168,7 @@ apply_series() { # apply_series <repo> <name> <patch>...
     if [ "$current" = "$patched" ]; then
         echo "build-app: $name: $# patch(es) already applied"
     elif [ "$current" = "$pinned" ]; then
-        for p in "$@"; do git -C "$repo" apply "$p"; done
+        for p in "$@"; do apply_title_patch "$repo" "$p"; done
         echo "build-app: $name: applied $# patch(es)"
     else
         echo "build-app: $name: the files the patches touch are neither pinned nor patched; reset $repo" \
@@ -186,7 +199,7 @@ make -C "$root/ps5/fan" PS5_PAYLOAD_SDK="$sdk" ELF="$fan_elf" > "$out/fan.build.
     { tail -30 "$out/fan.build.log" >&2; exit 1; }
 
 # ---- stable-diffusion.cpp and ggml, as static libraries -----------------------
-flags="-I$headers/include"
+flags="-I$headers/include -I$root/ps5"
 # sd.cpp and ggml throw, catch and use dynamic_cast; the PS5 target turns
 # exceptions and RTTI off by default. ggml's C code gets unwind tables too
 # (-fexceptions), so the app's abort callback can throw through ggml_abort
@@ -245,6 +258,7 @@ cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/models.cpp" -o "$obj/
 cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/net_family.cpp" -o "$obj/net_family.o"
 cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/lora_info.cpp" -o "$obj/lora_info.o"
 cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/mem_fit.cpp" -o "$obj/mem_fit.o"
+cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/klein_condition.cpp" -o "$obj/klein_condition.o"
 cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/gallery_labels.cpp" -o "$obj/gallery_labels.o"
 cxx -std=c++17 "${eh[@]}" -I "$sd/thirdparty" -c "$app_src/prompt_tags.cpp" -o "$obj/prompt_tags.o"
 # The model downloader (downloader.hpp): its pure part, the queue and routes, and the HTTPS
@@ -273,7 +287,7 @@ rm -f "$obj/libps5app_compat.a"
 cxx -fno-exceptions -fno-rtti -c "$vk/tooling/native/app_crt.cpp" -o "$obj/app_crt.o"
 cxx -fexceptions -fcxx-exceptions -c "$app_src/cpp_runtime.cpp" -o "$obj/app_cpp_runtime.o"
 app_objects=("$obj/app_crt.o" "$obj/app_cpp_runtime.o" "$obj/main.o" "$obj/apr_test.o" "$obj/gen_args.o" "$obj/app_status.o" "$obj/console_stats.o"
-    "$obj/models.o" "$obj/net_family.o" "$obj/lora_info.o" "$obj/mem_fit.o" "$obj/gallery_labels.o" "$obj/prompt_tags.o" "$obj/download_core.o" "$obj/downloader.o" "$obj/https_client.o" "$obj/ftp_writer.o" "$obj/upload.o")
+    "$obj/models.o" "$obj/net_family.o" "$obj/lora_info.o" "$obj/mem_fit.o" "$obj/klein_condition.o" "$obj/gallery_labels.o" "$obj/prompt_tags.o" "$obj/download_core.o" "$obj/downloader.o" "$obj/https_client.o" "$obj/ftp_writer.o" "$obj/upload.o")
 [ "$display" = 1 ] && app_objects+=("$obj/display.o" "$obj/dashboard.o" "$obj/qrcodegen.o" "$obj/pad_input.o" "$obj/image_file.o")
 
 # ---- the screen (display builds only) --------------------------------------------
@@ -462,8 +476,8 @@ title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titl
 app="$out/title/$title_id"
 rm -rf -- "$app"
 mkdir -p "$app/sce_sys" "$app/sce_module"
-mkdir -p "$app/models/text_encoders" "$app/models/vae" "$app/loras"
-for dir in models/text_encoders models/vae loras; do
+mkdir -p "$app/models/diffusion_models" "$app/models/text_encoders" "$app/models/vae" "$app/loras"
+for dir in models/diffusion_models models/text_encoders models/vae loras; do
     echo "Optional packaged weights. You can delete this file." > "$app/$dir/README.txt"
 done
 "$tool" self --sign --in "$out/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
@@ -525,7 +539,8 @@ fi
 # The docs for the web UI's Help tab (GET /ps5sd/v1/app/docs/<name>), and the
 # OpenAPI description (GET /ps5sd/v1/app/openapi.json).
 mkdir -p "$app/docs"
-cp "$root/docs/MODELS.md" "$root/docs/API.md" "$root/ps5/app/openapi.json" "$app/docs/"
+cp "$root/docs/MODELS.md" "$root/docs/API.md" "$root/docs/KLEIN-PERF.md" "$root/docs/PKG-LIBRARY.md" \
+    "$root/ps5/app/openapi.json" "$app/docs/"
 mkdir -p "$app/ftpsrv"
 cp "$ftpsrv_elf" "$app/ftpsrv/ps5sd-ftpsrv.elf"
 cp "$ftpsrv/LICENSE" "$app/ftpsrv/LICENSE.txt"

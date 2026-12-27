@@ -33,7 +33,7 @@ namespace ps5sd {
 struct NetTensor {
     std::string          name;
     std::vector<int64_t> shape;  // torch order: [out, in] for a linear weight
-    std::string          dtype;  // a .safetensors file's ("BF16", "I8", "F8_E4M3", ...); "" in a GGUF
+    std::string          dtype;  // a .safetensors file's ("BF16", "I8", "F8_E4M3", ...); the mapped block type in a GGUF
 };
 
 // What ComfyUI's quantizers wrote into a .safetensors file: the formats
@@ -55,6 +55,15 @@ std::string net_family_of(const std::vector<NetTensor> & tensors);
 // The family of a file. Read once per path, size and modification time, then
 // from a cache; safe from several threads.
 std::string net_family(const std::string & path);
+
+// Dominant stored matrix type by parameter count, independent of --type.
+std::string net_precision_of(const std::vector<NetTensor> & tensors);
+std::string net_precision(const std::string & path);
+
+// Describes the specific 9B BF16 + Qwen3 8B Q8_0 + FLUX.2 VAE layout.
+enum class KleinPart { none, diffusion, llm, vae };
+KleinPart klein_part_of(const std::vector<NetTensor> & tensors);
+KleinPart klein_part(const std::string & path);
 
 // What part of a model a file is, when it cannot run on its own: "diffusion
 // model" (a network without its text encoder, as FLUX, Z-Image and Wan come),

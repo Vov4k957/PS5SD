@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <climits>
+#include <sstream>
 #include <cstdio>
 
 #include "json.hpp"
@@ -83,7 +85,9 @@ bool fit_query_from_body(const std::string & body, FitQuery & q, std::string & e
     }
     auto integer = [&](const char * key, int fallback) {
         const auto it = j.find(key);
-        return it != j.end() && it->is_number() ? (int) it->get<double>() : fallback;
+        if (it == j.end() || !it->is_number()) return fallback;
+        const double value = it->get<double>();
+        return value >= INT_MIN && value <= INT_MAX ? (int)value : fallback;
     };
     q.width  = integer("width", 0);
     q.height = integer("height", 0);
@@ -92,6 +96,13 @@ bool fit_query_from_body(const std::string & body, FitQuery & q, std::string & e
         return false;
     }
     q.frames      = std::max(1, integer("video_frames", 1));
+    const auto refs = j.find("ref_images");
+    q.references = refs != j.end() && refs->is_array() ? (int)std::min<size_t>(refs->size(), INT_MAX)
+                                                       : std::max(0, integer("reference_count", 0));
+    q.reference_pixels = q.references ? (uint64_t)std::max(0, integer("reference_pixels", 0)) : 0;
+    const auto init = j.find("init_image");
+    q.init_image = init != j.end() && ((init->is_string() && !init->get_ref<const std::string &>().empty()) ||
+                                      (init->is_boolean() && init->get<bool>()));
     // a guide image: the request's own control_image, or "control": true (the web UI, which sends no image)
     const auto control = j.find("control_image");
     const auto flag    = j.find("control");
@@ -110,18 +121,43 @@ bool fit_query_from_body(const std::string & body, FitQuery & q, std::string & e
     q.pass_width  = q.width;
     q.pass_height = q.height;
     const auto hr = j.find("hires");
-    if (hr != j.end() && hr->is_object() && hr->value("enabled", false)) {
+    if (hr != j.end() && hr->is_object() && hr->contains("enabled") &&
+        (*hr)["enabled"].is_boolean() && (*hr)["enabled"].get<bool>()) {
         const double scale = hr->contains("scale") && (*hr)["scale"].is_number() ? (*hr)["scale"].get<double>() : 1.0;
         if (scale > 1.0) {
+            if (scale * std::max(q.width, q.height) > INT_MAX - 8.0) {
+                error = "hires target too large";
+                return false;
+            }
             // the server's rounding of the hires target (a multiple of 8)
             q.pass_width  = (int) std::lround(q.width * scale / 8.0) * 8;
             q.pass_height = (int) std::lround(q.height * scale / 8.0) * 8;
         }
     }
+    if (px(q.pass_width, q.pass_height) > INT64_MAX / q.frames) {
+        error = "request size too large";
+        return false;
+    }
     return true;
 }
 
+static bool unknown_variant(const FitQuery & q) {
+    if (q.family.find("FLUX.2 Klein") != 0) return false;
+    if (q.references || q.init_image || !q.loras.empty() || q.disk) return true;
+    // Keep the existing family limit for 4B guide images. The 9B
+    // calibration covers only its measured standalone configuration.
+    if (q.family != "FLUX.2 Klein 9B") return false;
+    if (q.control) return true;
+    return (q.inspected || !q.stored_type.empty()) &&
+           (q.stored_type != "Q4_0" || (!q.requested_type.empty() && q.requested_type != "q4_0"));
+}
+
 FitAnswer check_fit(const FitQuery & in) {
+    if (unknown_variant(in)) {
+        const auto label = in.family + (in.stored_type.empty() ? "" : " " + in.stored_type);
+        return { "tight", "No console measurement for this " + label +
+                 " configuration. Memory use depends on the active graph, references and LoRAs." };
+    }
     // a guide image: the family's limits with its ControlNet, where they were measured
     FitQuery q = in;
     if (q.control && limit_for(q.family + " + ControlNet") != nullptr) {
@@ -160,7 +196,24 @@ FitAnswer check_fit(const FitQuery & in) {
 }
 
 std::string fit_json(const FitQuery & q, const FitAnswer & a) {
+    nlohmann::json files = nlohmann::json::array();
+    bool packaged = !q.files.empty();
+    for (const auto & f : q.files) {
+        files.push_back({ { "role", f.role }, { "bytes", f.bytes }, { "stored_type", f.precision },
+                          { "packaged", f.packaged } });
+        packaged = packaged && f.packaged && f.bytes != 0;
+    }
     return nlohmann::json{ { "verdict", a.verdict },
+                           { "references", q.references },
+                           { "reference_pixels", q.reference_pixels },
+                           { "init_image", q.init_image },
+                           { "weights", files },
+                           { "all_packaged", packaged },
+                           { "disk_residency", q.disk },
+                           { "requested_type", q.requested_type },
+                           { "family_limit_applicable", !unknown_variant(q) && limit_for(q.family) != nullptr },
+                           { "memory", { { "pool", q.pool_bytes }, { "free", q.pool_free },
+                                         { "largest", q.largest_free } } },
                            { "message", a.message },
                            { "family", q.family },
                            { "width", q.pass_width },
@@ -221,7 +274,7 @@ std::string gb_text_fine(double bytes, bool up) {
 }  // namespace
 
 ModelWeights model_weights(const std::vector<std::string> & args) {
-    std::string diffusion, model, type, mode;
+    std::string diffusion, model, type, mode, backend;
     for (size_t i = 0; i < args.size(); i++) {
         std::string key = args[i], value;
         const size_t eq = key.find('=');
@@ -237,11 +290,28 @@ ModelWeights model_weights(const std::vector<std::string> & args) {
             model = value;
         } else if (key == "--type") {
             type = value;
+        } else if (key == "--params-backend") {
+            backend = value;
         } else if (key == "--lora-apply-mode") {
             mode = value;
         }
     }
     ModelWeights w;
+    w.requested_type = type;
+    // Match sd_parse_backend_assignment: a per-module value takes priority
+    // over the default, regardless of the order in the comma-separated list.
+    std::string fallback, specific;
+    std::istringstream input(backend);
+    for (std::string part; std::getline(input, part, ',');) {
+        part.erase(std::remove_if(part.begin(), part.end(), [](unsigned char ch) { return std::isspace(ch); }), part.end());
+        std::transform(part.begin(), part.end(), part.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+        auto eq = part.find('=');
+        auto key = part.substr(0, eq);
+        if (eq == std::string::npos) fallback = part;
+        else if (key == "all" || key == "default" || key == "*") fallback = part.substr(eq + 1);
+        else if (key == "diffusion" || key == "model" || key == "unet" || key == "dit") specific = part.substr(eq + 1);
+    }
+    w.disk = (specific.empty() ? fallback : specific) == "disk";
     w.file             = !diffusion.empty() ? diffusion : model;
     const bool   gguf  = ends_with_ci(w.file, ".gguf");
     const double bits  = type_bits(type);
@@ -256,7 +326,9 @@ ModelWeights model_weights(const std::vector<std::string> & args) {
 }
 
 std::string lora_refusal(uint64_t weights_bytes, uint64_t lora_bytes, uint64_t pool_bytes) {
-    if (lora_bytes == 0 || pool_bytes == 0 || weights_bytes + lora_bytes + kRunReserve <= pool_bytes) {
+    if (lora_bytes == 0 || pool_bytes == 0 ||
+        (pool_bytes >= kRunReserve && weights_bytes <= pool_bytes - kRunReserve &&
+         lora_bytes <= pool_bytes - kRunReserve - weights_bytes)) {
         return "";
     }
     const double left = (double) pool_bytes - (double) weights_bytes - (double) lora_bytes;

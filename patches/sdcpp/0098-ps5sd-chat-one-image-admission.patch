@@ -1,0 +1,192 @@
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index d752037..31c3284 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -151,6 +151,7 @@ static void finish_job_progress(AsyncGenerationJob& job) {
+     std::lock_guard<std::mutex> lock(job.progress_mutex);
+ #if defined(__PROSPERO__)
+     job.performance.finish();
++    job.chat_gate.release();
+ #endif
+     job.progress.finished = std::chrono::steady_clock::now();
+ }
+@@ -324,6 +325,10 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+         std::lock_guard<std::mutex> lock(job.progress_mutex);
+ #if defined(__PROSPERO__)
+         job.performance.append(result);
++        if (!job.chat_id.empty()) {
++            result["ps5sd_chat"] = {{"operation", job.chat_id}, {"preset", job.chat_preset},
++                                     {"request_sha256", job.chat_sha256}};
++        }
+ #endif
+         const auto& progress = job.progress;
+         const auto end       = progress.finished == std::chrono::steady_clock::time_point{}
+@@ -907,6 +912,9 @@ void async_job_worker(ServerRuntime& runtime) {
+                 job->result_text.clear();
+             }
+ 
++#if defined(__PROSPERO__)
++            job->performance.remember(job->status == AsyncJobStatus::Completed);
++#endif
+             purge_expired_jobs(manager);
+         }
+         sd_events_notify();
+diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
+index 2af89f2..49b00f6 100644
+--- a/examples/server/async_jobs.h
++++ b/examples/server/async_jobs.h
+@@ -16,6 +16,7 @@
+ #include "runtime.h"
+ #if defined(__PROSPERO__)
+ #include "app/ps5sd_job_perf.hpp"
++#include "app/ps5sd_chat.hpp"
+ #endif
+ 
+ enum class AsyncJobKind {
+@@ -92,6 +93,8 @@ struct AsyncGenerationJob {
+     AsyncJobProgress progress;
+ #if defined(__PROSPERO__)
+     ps5sd::perf::JobReport performance;
++    ps5sd::chat::Gate chat_gate;
++    std::string chat_id, chat_preset, chat_sha256;
+ #endif
+     mutable std::mutex preview_mutex;
+     std::string preview_b64;
+diff --git a/examples/server/auth.cpp b/examples/server/auth.cpp
+index 3d89255..332396b 100644
+--- a/examples/server/auth.cpp
++++ b/examples/server/auth.cpp
+@@ -1,5 +1,8 @@
+ // PS5SD: CORS, the request size limit and the API key (auth.h).
+ #include "auth.h"
++#if defined(__PROSPERO__)
++#include "app/ps5sd_chat.hpp"
++#endif
+ #include "api_error.h"
+ 
+ #include <algorithm>
+@@ -292,6 +295,16 @@ httplib::Server::HandlerResponse guard(const httplib::Request& req, httplib::Res
+         return HR::Handled;
+     }
+ 
++#if defined(__PROSPERO__)
++    // Keep normal API authentication. A reserved launch accepts a single
++    // laptop as writer until exit, including while its preset is loading.
++    if (ps5sd::chat::enabled() && req.method != "GET" && req.method != "HEAD" &&
++        (!same_key(req.get_header_value("X-PS5SD-Visit"), ps5sd::chat::visit) ||
++         !ps5sd::chat::route(req.method, req.path))) {
++        json_reply(res, 409, api_error("reserved", "PS5SD is serving a chat request"));
++        return HR::Handled;
++    }
++#endif
+     const bool open         = is_open_route(req);
+     const uint64_t length   = std::strtoull(req.get_header_value("Content-Length").c_str(), nullptr, 10);
+     const bool upload       = req.method == "PUT" && starts_with(req.path, "/ps5sd/v1/app/uploads/");
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+index 3358d96..3b4a307 100644
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -15,6 +15,9 @@
+ #include "model_catalog.h"
+ #include "server_activity.h"
+ #include "server_hooks.h"
++#if defined(__PROSPERO__)
++#include "app/lora_info.hpp"
++#endif
+ 
+ namespace fs = std::filesystem;
+ 
+@@ -419,6 +422,11 @@ static json make_capabilities_json(ServerRuntime& runtime) {
+         {"ref_image_preset", ref_preset != nullptr ? json(ref_preset) : json(nullptr)},
+     };
+     result["generation_features"] = generation_features;
++#if defined(__PROSPERO__)
++    if (ps5sd::chat::enabled()) {
++        result["ps5sd_chat"] = {{"schema", 1}, {"count", 1}, {"job_prefix", "job_chat_"}};
++    }
++#endif
+     result["runtime"]             = model_status(runtime);
+     result["current_mode"]        = current_mode;
+     result["supported_modes"]     = supported_modes;
+@@ -829,6 +837,30 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
+             const bool random_seed = !(body.contains("seed") && body["seed"].is_number_integer() &&
+                                        body["seed"].get<int64_t>() >= 0);
+ 
++            auto job = std::make_shared<AsyncGenerationJob>();
++#if defined(__PROSPERO__)
++            if (ps5sd::perf::enabled()) {
++                const auto digest = ps5sd::sha256_hex(req.body);
++                std::snprintf(job->performance.request, sizeof(job->performance.request), "%s", digest.c_str());
++            }
++            if (ps5sd::chat::enabled() && !body.contains("ps5sd_chat")) {
++                send_api_error(res, 400, "invalid_request", "Expected a tagged Klein request");
++                return;
++            }
++            if (body.contains("ps5sd_chat")) {
++                if (!ps5sd::chat::admit(body, repeat, sd_get_ref_image_preset(runtime->sd_ctx),
++                                       job->chat_id, job->chat_preset)) {
++                    send_api_error(res, 400, "invalid_request", "Expected one Klein image or reference edit");
++                    return;
++                }
++                if (!job->chat_gate.take() || !ps5sd_chat_preset(job->chat_preset.c_str())) {
++                    send_api_error(res, 409, "conflict", "Selected packaged Klein preset is not ready");
++                    return;
++                }
++                job->chat_sha256 = ps5sd::perf::enabled() ? job->performance.request : ps5sd::sha256_hex(req.body);
++                body.erase("ps5sd_chat");
++            }
++#endif
+             ImgGenJobRequest request;
+             std::string error_message;
+             if (!parse_img_gen_request(body, *runtime, request, error_message)) {
+@@ -838,7 +870,6 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
+             }
+ 
+             AsyncJobManager& manager                = *runtime->async_job_manager;
+-            std::shared_ptr<AsyncGenerationJob> job = std::make_shared<AsyncGenerationJob>();
+             job->kind                               = AsyncJobKind::ImgGen;
+             job->status                             = AsyncJobStatus::Queued;
+             job->created_at                         = unix_timestamp_now_ms();
+@@ -853,9 +884,27 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
+                     send_api_error(res, 429, "queue_full", "job queue is full");
+                     return;
+                 }
+-                job->id               = make_async_job_id(manager);
++#if defined(__PROSPERO__)
++                if (!job->chat_id.empty()) {
++                    job->id = "job_chat_" + job->chat_id;
++                    if (job->img_gen.gen_params.batch_count != 1 || count_pending_jobs(manager) ||
++                        manager.jobs.count(job->id) || manager.expired_jobs.count(job->id) ||
++                        !ps5sd_chat_claim(job->chat_id.c_str())) {
++                        send_api_error(res, 409, "conflict", "Busy or operation already claimed. Check its job id.");
++                        return;
++                    }
++                } else
++#endif
++                {
++                    job->id = make_async_job_id(manager);
++                }
+                 manager.jobs[job->id] = job;
+-                manager.queue.push_back(job->id);
++                try {
++                    manager.queue.push_back(job->id);
++                } catch (...) {
++                    manager.jobs.erase(job->id);
++                    throw;
++                }
+             }
+ 
+             manager.cv.notify_one();
+diff --git a/examples/server/runtime.cpp b/examples/server/runtime.cpp
+index 7d54aa1..89e456d 100644
+--- a/examples/server/runtime.cpp
++++ b/examples/server/runtime.cpp
+@@ -451,7 +451,7 @@ void refresh_lora_cache(ServerRuntime& rt) {
+     // Keep adapter names relative. The same key is used by presets and the UI.
+     std::set<std::string> ps5_lora_keys;
+     std::error_code pkg_ec;
+-    if (fs::is_directory("/app0/loras", pkg_ec))
++    if (rt.ctx_params->lora_model_dir != "/app0/loras" && fs::is_directory("/app0/loras", pkg_ec))
+         directories.push_back(make_model_root(fs::u8path("/app0/loras"), true));
+ #endif
+     if (!rt.ctx_params->lora_model_dir.empty()) {

@@ -124,7 +124,9 @@ bool is_model_path_option(const std::string & o) {
         "-m",           "--model",       "--diffusion-model", "--high-noise-diffusion-model", "--vae",
         "--taesd",      "--tae",         "--clip_l",      "--clip_g",          "--clip_vision",                "--t5xxl",
         "--llm",        "--llm_vision",  "--control-net",     "--upscale-model",              "--photo-maker",
-        "--audio-vae",  "--tokenizer",
+        "--audio-vae",  "--tokenizer",   "--qwen2vl",     "--qwen2vl_vision",     "--uncond-diffusion-model",
+        "--audio-encoder", "--embeddings-connectors", "--ip-adapter", "--motion-module", "--pulid-weights",
+        "--ad-model",
     };
     for (const char * k : kOptions) {
         if (o == k) {
@@ -132,6 +134,42 @@ bool is_model_path_option(const std::string & o) {
         }
     }
     return false;
+}
+
+std::vector<std::pair<std::string, std::string>> weight_files(const std::vector<std::string> & args) {
+    std::vector<std::pair<std::string, std::string>> result;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto eq = args[i].find('=');
+        auto key = args[i].substr(0, eq);
+        if (!is_model_path_option(key)) continue;
+        std::string value;
+        if (eq != std::string::npos) value = args[i].substr(eq + 1);
+        else if (i + 1 < args.size()) value = args[++i];
+        result.emplace_back(key == "-m" ? "model" : key.substr(2), std::move(value));
+    }
+    return result;
+}
+
+std::string package_error(const std::vector<std::string> & args) {
+    const auto files = weight_files(args);
+    if (files.empty()) return "No packaged weights selected";
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto eq = args[i].find('=');
+        const auto opt = args[i].substr(0, eq);
+        const bool lora = opt == "--lora-model-dir";
+        if (!lora && opt != "--hires-upscalers-dir" && opt != "--embd-dir") continue;
+        const auto value = eq != std::string::npos ? args[i].substr(eq + 1) :
+                           i + 1 < args.size() ? args[++i] : "";
+        const auto root = pkg::root(lora);
+        if (root.empty() || (fs::u8path(value).lexically_normal() != root && !pkg::inside(value, lora)))
+            return "PS5SD_PKG_ONLY requires " + opt + " in " + root.string();
+    }
+    for (const auto & file : files) {
+        if (!pkg::inside(file.second) || !pkg::regular(fs::u8path(file.second))) {
+            return "PS5SD_PKG_ONLY requires " + file.first + " in /app0/models/";
+        }
+    }
+    return {};
 }
 
 namespace {

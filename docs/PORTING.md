@@ -552,3 +552,13 @@ out, errors as `{"error": {"message", "code"}}` (`error_json`), nothing thrown a
 | `POST downloads/<id>/retry` | | a failed or cancelled one queued again, from its `.part` (202) |
 | `POST downloads/clear` | | the finished ones leave the list (200, the list) |
 | `POST hf/search` | `{"q", "limit"?}` (default 20, at most 50) | `{"results": [{"repo", "downloads", "likes", "files": [{"path", "bytes", "url"}]}]}`: Hugging Face's `/api/models` sorted by downloads, repositories without a model file left out, the sizes from `/api/models/<repo>?blobs=true` (four connections), `url` the file's resolve URL on `main` |
+
+## Opt-in Klein work
+
+Patch 0097 in patches/sdcpp connects the ordered loader, segment planner, encoder
+and per-image timings to the statically linked title headers in ps5/app. Patch 0005
+in patches/ggml measures existing Vulkan submissions and waits. Patch 0098 in
+patches/sdcpp reserves a single job for the chat client. Patch 0099 coalesces
+adjacent Q8_0 row reads in the text encoder. The package binding and GGUF
+metadata reader live in ps5/app. The APR binding stays on the pooled reader
+and follows its lifetime. See [Klein measurements](KLEIN-PERF.md).

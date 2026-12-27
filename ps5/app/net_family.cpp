@@ -1,12 +1,15 @@
 // What net_family.hpp says.
 #include "net_family.hpp"
+#include "ps5sd_perf.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 
@@ -30,6 +33,8 @@ bool ends(const std::string & s, const std::string & p) {
 struct Reader {
     std::ifstream & in;
     bool            bad = false;
+    const bool      buffered = perf::flag("PS5SD_GGUF_BUFFERED");
+    uint64_t        seeks = 0, skips = 0, bytes = 0;
 
     template <typename T> T get() {
         T v{};
@@ -51,8 +56,25 @@ struct Reader {
         return s;
     }
     void skip(uint64_t n) {
-        in.seekg((std::streamoff) n, std::ios::cur);
-        bad = bad || !in;
+        if (bad || n > uint64_t((std::numeric_limits<std::streamoff>::max)()) || n > UINT64_MAX - bytes) {
+            bad = true;
+            return;
+        }
+        bytes += n;
+        // A Qwen GGUF can have hundreds of thousands of short strings.
+        // Consume them through the current file buffer without repeatedly
+        // invalidating it. Large metadata arrays still cost a single seek.
+        if (buffered && n <= 256) {
+            ++skips;
+            if (n) {
+                in.ignore(static_cast<std::streamsize>(n));
+                bad = !in || in.gcount() != static_cast<std::streamsize>(n);
+            }
+        } else {
+            ++seeks;
+            in.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+            bad = !in;
+        }
     }
     // One metadata value of GGUF type t (the tokenizer's arrays hold 100k+ strings: skipped, not kept).
     void skip_value(uint32_t t, int depth = 0) {
@@ -64,7 +86,8 @@ struct Reader {
             const uint32_t et = get<uint32_t>();
             const uint64_t n  = get<uint64_t>();
             if (et < 13 && et != 8 && et != 9) {
-                skip(n * size[et]);
+                if (n > UINT64_MAX / size[et]) bad = true;
+                else skip(n * size[et]);
             } else {
                 for (uint64_t i = 0; i < n && !bad; i++) {
                     skip_value(et, depth + 1);
@@ -79,6 +102,7 @@ struct Reader {
 };
 
 bool read_gguf(std::ifstream & in, std::vector<NetTensor> & out) {
+    perf::Timer clock(perf::gguf_scan_us);
     Reader         r{ in };
     const uint32_t version = r.get<uint32_t>();
     const uint64_t n_t     = r.get<uint64_t>();
@@ -101,9 +125,28 @@ bool read_gguf(std::ifstream & in, std::vector<NetTensor> & out) {
             t.shape.push_back((int64_t) r.get<uint64_t>());
         }
         std::reverse(t.shape.begin(), t.shape.end());  // ggml's ne[0] is torch's last dimension
-        r.get<uint32_t>();                             // type
+        // Numeric type ids from the pinned ggml.h. Preserve unknown ids
+        // instead of inferring a quantization from the file name.
+        const auto type = r.get<uint32_t>();
+        switch (type) {
+            case 0: t.dtype = "F32"; break;
+            case 1: t.dtype = "F16"; break;
+            case 2: t.dtype = "Q4_0"; break;
+            case 8: t.dtype = "Q8_0"; break;
+            case 12: t.dtype = "Q4_K"; break;
+            case 13: t.dtype = "Q5_K"; break;
+            case 14: t.dtype = "Q6_K"; break;
+            case 30: t.dtype = "BF16"; break;
+            default: t.dtype = "ggml_" + std::to_string(type); break;
+        }
         r.get<uint64_t>();                             // offset
         out.push_back(std::move(t));
+    }
+    if (!r.bad) {
+        perf::add(perf::gguf_scans);
+        perf::add(perf::gguf_skipped_bytes, r.bytes);
+        perf::add(perf::gguf_seeks, r.seeks);
+        perf::add(perf::gguf_buffered_skips, r.skips);
     }
     return !r.bad;
 }
@@ -494,6 +537,86 @@ NetFormat net_format_of(const std::vector<NetTensor> & tensors, const ComfyQuant
     return out;
 }
 
+std::string net_precision_of(const std::vector<NetTensor> & tensors) {
+    // By parameter count, so a few F32 layer norms do not mask BF16 matrices.
+    std::map<std::string, long double> counts;
+    for (const auto & t : tensors) {
+        if (t.dtype.empty() || t.shape.size() < 2) continue;
+        long double n = 1;
+        for (auto dim : t.shape) {
+            if (dim <= 0 || dim > INT32_MAX) { n = 0; break; }
+            n *= dim;
+        }
+        if (n > 0) counts[t.dtype] += n;
+    }
+    const auto best = std::max_element(counts.begin(), counts.end(),
+                                        [](const auto & a, const auto & b) { return a.second < b.second; });
+    return best == counts.end() ? "" : best->first;
+}
+
+// Matrix precision alone is ambiguous (e.g. a Q8_0 Qwen3-4B). Recognize
+// the three separate components of the packaged 9B profile by their tensors.
+// Shapes here have already been converted from GGML order to torch order.
+KleinPart klein_part_of(const std::vector<NetTensor> & tensors) {
+    std::bitset<8>  dual;
+    std::bitset<24> single;
+    std::bitset<36> query, key, norm;
+    bool input = false, text = false, table = false;
+    bool encoder = false, decoder = false;
+    for (const auto & t : tensors) {
+        const auto info = key_of(t.name);
+        if (info.role == Role::down || info.role == Role::up) return KleinPart::none;
+        if (info.role != Role::weight) continue;
+        const auto & k = info.k;
+        const auto & dims = t.shape;
+        auto matrix = [&](int64_t out, int64_t in) {
+            return dims.size() == 2 && dims[0] == out && dims[1] == in;
+        };
+        if (k == "img.in" || k == "x.embedder") input = matrix(4096, 128) && t.dtype == "BF16";
+        if (k == "txt.in" || k == "context.embedder") text = matrix(4096, 12288) && t.dtype == "BF16";
+        for (const char * prefix : { "double.blocks.", "transformer.blocks." }) {
+            const int i = index_after(k, prefix);
+            if (i < 0) continue;
+            if (size_t(i) >= dual.size()) return KleinPart::none;
+            const auto part = after_index(k, prefix);
+            if (t.dtype == "BF16" && ((part == "img.attn.qkv" && matrix(12288, 4096)) ||
+                                       (part == "attn.to.q" && matrix(4096, 4096)))) dual.set(i);
+        }
+        for (const char * prefix : { "single.blocks.", "single.transformer.blocks." }) {
+            const int i = index_after(k, prefix);
+            if (i < 0) continue;
+            if (size_t(i) >= single.size()) return KleinPart::none;
+            const auto part = after_index(k, prefix);
+            if ((part == "linear1" || part == "attn.to.qkv.mlp.proj") &&
+                matrix(36864, 4096) && t.dtype == "BF16") single.set(i);
+        }
+        if (k == "token.embd" || k == "model.embed.tokens") {
+            table = dims.size() == 2 && dims[0] > 100000 && dims[1] == 4096 && t.dtype == "Q8_0";
+        }
+        for (const char * prefix : { "blk.", "model.layers." }) {
+            const int i = index_after(k, prefix);
+            if (i < 0) continue;
+            if (size_t(i) >= query.size()) return KleinPart::none;
+            const auto part = after_index(k, prefix);
+            if ((part == "attn.q" || part == "self.attn.q.proj") && matrix(4096, 4096) && t.dtype == "Q8_0")
+                query.set(i);
+            if ((part == "attn.k" || part == "self.attn.k.proj") && matrix(1024, 4096) && t.dtype == "Q8_0")
+                key.set(i);
+            if ((part == "attn.q.norm" || part == "self.attn.q.norm") && dims.size() == 1 && dims[0] == 128)
+                norm.set(i);
+        }
+        if (dims.size() == 4 && dims[2] == 3 && dims[3] == 3 &&
+            (t.dtype == "F16" || t.dtype == "BF16" || t.dtype == "F32")) {
+            if (ends(k, "encoder.conv.out") && dims[0] == 64 && dims[1] > 0) encoder = true;
+            if (ends(k, "decoder.conv.in") && dims[0] > 0 && dims[1] == 32) decoder = true;
+        }
+    }
+    if (input && text && dual.all() && single.all() && !table && !decoder) return KleinPart::diffusion;
+    if (table && query.all() && key.all() && norm.all() && !input && !decoder) return KleinPart::llm;
+    if (encoder && decoder && !input && !table) return KleinPart::vae;
+    return KleinPart::none;
+}
+
 namespace {
 
 struct Seen {
@@ -501,6 +624,8 @@ struct Seen {
     fs::file_time_type time;
     std::string        family, part;
     NetFormat          format;
+    std::string        precision;
+    KleinPart          klein = KleinPart::none;
 };
 
 // A file's family, part and format, read once per path, size and modification time.
@@ -525,11 +650,15 @@ bool seen(const std::string & path, Seen & out) {
     }
     std::vector<NetTensor> tensors;
     ComfyQuant             quant;
-    out = Seen{ size, time, "", "", {} };
+    out = Seen{ size, time, "", "", {}, "" };
     if (read_net_tensors(path, tensors, &quant)) {
         out.family = net_family_of(tensors);
         out.part   = net_part_of(tensors);
         out.format = net_format_of(tensors, quant);
+        out.precision = net_precision_of(tensors);
+        if (out.format.loads && ((out.family == "FLUX.2 Klein 9B" && out.precision == "BF16") ||
+                                 (out.part == "text encoder" && out.precision == "Q8_0") || out.part == "VAE"))
+            out.klein = klein_part_of(tensors);
     }
     std::lock_guard<std::mutex> lock(mu);
     cache[path] = out;
@@ -546,6 +675,16 @@ std::string net_part(const std::string & path) {
 std::string net_family(const std::string & path) {
     Seen s;
     return seen(path, s) ? s.family : "";
+}
+
+KleinPart klein_part(const std::string & path) {
+    Seen s;
+    return seen(path, s) ? s.klein : KleinPart::none;
+}
+
+std::string net_precision(const std::string & path) {
+    Seen s;
+    return seen(path, s) ? s.precision : "";
 }
 
 NetFormat net_format(const std::string & path) {

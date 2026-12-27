@@ -136,6 +136,10 @@ struct ModelLibrary {
 // The model options whose value is a path (-m, --vae, --llm, ...).
 bool is_model_path_option(const std::string & option);
 
+// Inspect the resolved argument vector, including server-args.txt overrides.
+std::vector<std::pair<std::string, std::string>> weight_files(const std::vector<std::string> & args);
+std::string package_error(const std::vector<std::string> & args);
+
 // The sd-server options a preset's "# defaults:" stand for: --steps,
 // --cfg-scale, --sampling-method, --scheduler, --width, --height, --clip-skip. A value that
 // cannot be one (not a number, out of range, an odd name, a size that is not a

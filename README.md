@@ -91,6 +91,13 @@ onto the console with the web UI's upload button or by FTP; [docs/MODELS.md](doc
 steps, the preset format for models of several files, and which models fit. How the downloader works is in
 [docs/PORTING.md](docs/PORTING.md#the-model-downloader-downloadercpp-https_clientcpp-download_corecpp-cataloghpp).
 
+For a local title with all weights bundled, see [packaged models](docs/PKG-LIBRARY.md).
+The [Klein 9B preset](docs/PKG-LIBRARY.md#bundled-flux2-klein-9b-bf16)
+can be registered from a sealed package with the BF16 model, Qwen3-8B Q8_0
+and FLUX.2 VAE. Selecting it stays under your control.
+The [Klein measurement guide](docs/KLEIN-PERF.md) covers the optional switches, how to
+record cold, warm and edit jobs, and how to compare the decoded pixels.
+
 ## API
 
 Port 7860 serves the web UI and the A1111, OpenAI and sd-server APIs, plus PS5SD's own routes:

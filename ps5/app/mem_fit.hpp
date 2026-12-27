@@ -28,6 +28,15 @@
 
 namespace ps5sd {
 
+// Source footprint only. With disk residency a whole component is never a
+// justified estimate of its live device allocation.
+struct FitFile {
+    std::string role;
+    std::string precision;
+    uint64_t    bytes = 0;
+    bool        packaged = false;
+};
+
 struct FitQuery {
     std::string family;            // net_family of the loaded model: "SDXL", "FLUX.2 Klein 4B", ...
     int         width  = 0;        // the request's size
@@ -38,6 +47,14 @@ struct FitQuery {
     bool        control = false;   // a guide image (ControlNet): its own limits ("<family> + ControlNet")
     int64_t     largest_ok = 0;    // width x height of the largest run that worked since the model loaded
     bool        other_model_before = false;  // another model ran in this start of PS5SD
+    int references = 0;
+    uint64_t reference_pixels = 0; // source pixels if supplied, no image data needed
+    bool init_image = false;
+    bool inspected = false;
+    bool disk = false;
+    std::string stored_type, requested_type;
+    uint64_t pool_bytes = 0, pool_free = 0, largest_free = 0;
+    std::vector<FitFile> files;
     std::vector<std::string> loras;  // the paths of the request's "lora" list, as the web UI sends them
 };
 
@@ -69,6 +86,8 @@ constexpr uint64_t kRunReserve = 4ull << 30;
 
 struct ModelWeights {
     std::string file;                     // the diffusion model: --diffusion-model, else --model or -m
+    std::string requested_type;
+    bool        disk = false;
     double      scale = 1.0;              // bytes in memory per byte of the file (--type converts while loading)
     bool        lora_at_runtime = false;  // LoRAs stay next to the weights instead of being merged into them
 };

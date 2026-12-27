@@ -36,6 +36,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 void ps5sd_apr_test(const char * path);
+extern "C" bool ps5sd_weights_trim(bool idle_only);
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -70,6 +71,11 @@ void ps5sd_apr_test(const char * path);
 #include <vulkan/vulkan_core.h>
 
 #include "app_status.hpp"
+#include "ps5sd_perf.hpp"
+#include "photo_cache.hpp"
+#include "klein_condition.hpp"
+#include "klein_package.hpp"
+#include "ps5sd_chat.hpp"
 #include "console_stats.hpp"
 #include "gen_args.hpp"
 #include "ggml-backend.h"
@@ -388,6 +394,13 @@ std::atomic<bool> g_standby{false};
 std::mutex  g_model_mutex;
 std::string g_loaded_id;
 std::string g_good_id;
+std::vector<std::string> g_loaded_args;
+std::vector<std::string> g_tuning;
+
+std::vector<std::string> loaded_args() {
+    std::lock_guard<std::mutex> lock(g_model_mutex);
+    return g_loaded_args;
+}
 
 std::string loaded_id() {
     std::lock_guard<std::mutex> lock(g_model_mutex);
@@ -616,6 +629,7 @@ void log_memory(const char * when) {
     const PoolFree parts = pool_free(pool);
     struct ps5_heap_stats heap = {};
     ps5_heap_stats(&heap);
+    ps5sd::perf::memory(parts.total, parts.largest, heap.mapped_bytes);
     std::printf("ps5sd: memory %s: pool free %.2f of %.2f GiB (in %d parts: %.2f GiB, the largest %.2f), cpu heap %.2f GiB "
                 "(peak %.2f)",
                 when, free / kGiB, pool / kGiB, parts.parts, parts.total / kGiB, parts.largest / kGiB,
@@ -1010,8 +1024,9 @@ bool server_plan(ServerPlan & plan, std::string & error) {
     // the embeddings directory with the throwing std::filesystem::exists, and
     // on the console stat("") fails with EINVAL, not ENOENT, which libc++
     // throws on.
+    const bool strict_pkg = perf::flag("PS5SD_PKG_ONLY");
     if (!names({ "--lora-model-dir" })) {
-        args.insert(args.end(), { "--lora-model-dir", loras_dir() });
+        args.insert(args.end(), { "--lora-model-dir", strict_pkg ? "/app0/loras" : loras_dir() });
     }
     // The text encoder's result for the last prompt only (sd.cpp keeps 4): the
     // same prompt with a new seed still skips the encoder. Each entry is CPU heap,
@@ -1021,14 +1036,18 @@ bool server_plan(ServerPlan & plan, std::string & error) {
         args.insert(args.end(), { "--conditioning-cache-size", "1" });
     }
     if (!names({ "--embd-dir" })) {
-        args.insert(args.end(), { "--embd-dir", kEmbeddings });
+        args.insert(args.end(), { "--embd-dir", strict_pkg ? "/app0/models/embeddings" : kEmbeddings });
     }
     // Upscaler models for the hires fix and POST /sdcpp/v1/upscale (sd-server
     // lists the top of the folder).
     if (!names({ "--hires-upscalers-dir" })) {
-        args.insert(args.end(), { "--hires-upscalers-dir", kUpscalers });
+        args.insert(args.end(), { "--hires-upscalers-dir", strict_pkg ? "/app0/models/upscalers" : kUpscalers });
     }
     args.insert(args.end(), extra.begin(), extra.end());
+    if (strict_pkg) {
+        error = package_error(args);
+        if (!error.empty()) return false;
+    }
     for (size_t i = 0; i + 1 < args.size(); i++) {
         if (args[i] == "--listen-port") {
             g_server_port = std::atoi(args[i + 1].c_str());
@@ -1075,6 +1094,22 @@ bool write_active_model(const std::string & id) {
 // The entry's settings ("# defaults:") as the server's request defaults, set
 // at run time, so a switch needs no restart; nullptr clears them (standby).
 void apply_preset_settings(const ModelEntry * entry) {
+    if (perf::enabled()) {
+        auto& current = perf::state();
+        std::lock_guard<std::mutex> lock(current.stamp_mutex);
+        current.stamp.preset[0] = current.stamp.family[0] = current.stamp.previous[0] = 0;
+        if (entry && entry->kind == "preset") {
+            try {
+                const auto id = sha256_hex(nlohmann::json::array({entry->id, entry->args, entry->defaults,
+                    entry->prompt_starter, entry->negative_starter}).dump());
+                const auto family = model_family(*entry);
+                std::snprintf(current.stamp.preset, sizeof(current.stamp.preset), "%s", id.c_str());
+                std::snprintf(current.stamp.family, sizeof(current.stamp.family), "%s", family.c_str());
+            } catch (...) {
+                // Incomplete provenance must not prevent model loading.
+            }
+        }
+    }
     if (entry == nullptr) {
         sd_server_set_request_defaults(-1, -1, "", "", -1, -1);
         sd_server_set_preset_extras(-1, "", "", "");
@@ -1094,6 +1129,9 @@ void start_thread(std::function<void()> & fn);  // below
 // screen's model and phase, and the preset's settings as the request defaults.
 // True when it loaded.
 bool load_plan(const ServerPlan & plan, bool standby) {
+    if (ps5sd::perf::segment_reads() || ps5sd::perf::memory_policy()) ps5sd_weights_trim(false);
+    ps5sd::photo_cache().clear();
+    klein::configure({}, {});
     g_standby = standby;
     // one printf: the server's threads log at the same time
     std::string line = standby ? "ps5sd: load --standby" : "ps5sd: load";
@@ -1111,6 +1149,7 @@ bool load_plan(const ServerPlan & plan, bool standby) {
     {
         std::lock_guard<std::mutex> lock(g_model_mutex);
         g_loaded_id.clear();
+        g_loaded_args.clear();
     }
     publish_model_state();
     // The settings of the entry being loaded (none in standby, or when
@@ -1130,6 +1169,7 @@ bool load_plan(const ServerPlan & plan, bool standby) {
     argv.push_back(nullptr);
     sd_server_failure_log_begin();
     const int rc = sd_server_load((int) args.size(), argv.data());
+    if (!standby && rc == 0) klein::configure(plan.args, g_tuning);
     std::printf("ps5sd: sd_server_load returned %d\n", rc);
     return rc == 0;
 }
@@ -1183,11 +1223,17 @@ void run_server() {
     g_server_started = true;
     start_thread(serve);
 
+    bool first_plan = true;
     bool force_standby = false;  // a model failed to load with none to go back to
     while (!g_quit_requested && !g_server_done) {
         std::string error;
         ServerPlan  plan;
         const bool  moving  = g_hold_standby;
+        // The first pass may already have scanned the packaged preset and
+        // the initial server arguments. Keep those cold-start counters.
+        if (perf::enabled() && !first_plan) perf::reset();
+        first_plan = false;
+        const auto discovery_start = ps5sd::perf::now();
         const bool  standby = force_standby || moving || !server_plan(plan, error);
         if (standby) {
             // No model yet (a fresh install), or model.txt names one that is
@@ -1198,7 +1244,18 @@ void run_server() {
             plan = standby_plan();
         }
         force_standby = false;
+        auto & stats = ps5sd::perf::state();
+        const auto load_start = ps5sd::perf::now();
+        stats.discover = load_start - discovery_start;
+        stats.ready = 0;
         const bool        ok   = load_plan(plan, standby);
+        const auto load_end = ps5sd::perf::now();
+        stats.load = load_end - load_start;
+        if (perf::enabled()) {
+            std::lock_guard<std::mutex> hold(stats.stamp_mutex);
+            stats.load_stats = perf::snapshot();
+        }
+        if (ok && !standby) stats.ready = load_end;
         const std::string port = std::to_string(g_server_port.load());
         if (g_quit_requested || g_server_done) {
             break;
@@ -1212,6 +1269,7 @@ void run_server() {
             {
                 std::lock_guard<std::mutex> lock(g_model_mutex);
                 g_loaded_id = plan.id;
+                g_loaded_args = plan.args;
                 g_good_id   = plan.id;
             }
             ++g_model_loads;
@@ -1702,6 +1760,11 @@ class FolderWrite {
 // again with it, once the request that asks has been answered (models/active,
 // and A1111's options). The HTTP status; the body in out.
 int ask_switch(const std::string & id, std::string & out) {
+    chat::Gate selection;
+    if (chat::enabled() && !selection.take()) {
+        out = error_json("A chat image or a preset change is in progress", "conflict");
+        return 409;
+    }
     ModelEntry  entry;
     std::string error;
     if (!library().find(id, entry, error)) {
@@ -1738,6 +1801,13 @@ int ask_switch(const std::string & id, std::string & out) {
         return 409;
     }
     set_load_error("", "");  // a new try: the last failure is old news
+    if (perf::flag("PS5SD_PKG_ONLY")) {
+        const auto missing = package_error(entry.args);
+        if (!missing.empty()) {
+            out = error_json(missing);
+            return 400;
+        }
+    }
     if (entry.id == loaded_id()) {
         out = models_json(library(), entry.id, entry.id, false);
         return 200;
@@ -1862,19 +1932,17 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
     if (loras.empty()) {
         return "";
     }
-    const std::string id = loaded_id();
-    ModelEntry        entry;
-    std::string       ignored;
-    if (id.empty() || !library().find(id, entry, ignored)) {
-        return "";
-    }
+    const auto args = loaded_args();
     std::vector<std::string> files;
     for (const std::string & l : loras) {
         const auto bundled = resolved ? std::filesystem::path{} : pkg::packaged(l, true);
         files.push_back(resolved ? l : bundled.empty() ? lora_path_in(loras_dir(), l) : bundled.string());
+        if (perf::flag("PS5SD_PKG_ONLY") && (!pkg::inside(files.back(), true) || !regular_file_bytes(files.back()))) {
+            return "PS5SD_PKG_ONLY requires all selected LoRAs in /app0/loras/";
+        }
     }
     std::vector<std::string> unreadable;
-    const std::string        why = lora_memory_check(entry.args, files, (uint64_t) sceKernelGetDirectMemorySize(),
+    const std::string        why = lora_memory_check(args, files, (uint64_t) sceKernelGetDirectMemorySize(),
                                                      regular_file_bytes, unreadable);
     for (size_t i = 0; resolved && i < unreadable.size(); i++) {  // the run's check, not every fit hint
         const std::string & u = unreadable[i];
@@ -1884,6 +1952,29 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
 }
 
 }  // namespace
+
+extern "C" bool ps5sd_chat_preset(const char * id) {
+    if (!id || !*id || !ps5sd::chat::enabled() || g_quit_requested || g_switch_pending ||
+        g_switching || g_standby || g_hold_standby || loaded_id() != id) return false;
+    ModelEntry entry;
+    std::string error;
+    const auto active = read_lines(kModel);
+    if (active.empty() || active.front() != id || !library().find(id, entry, error) ||
+        entry.kind != "preset" || !entry.missing.empty()) return false;
+    const auto family = model_family(entry);
+    return (family == "FLUX.2 Klein 9B" || family == "FLUX.2 Klein 4B") && package_error(loaded_args()).empty();
+}
+
+extern "C" bool ps5sd_chat_claim(const char * id) {
+    if (!id || !ps5sd::chat::valid_id(id) || !ps5sd::chat::consume_visit()) return false;
+    // A durable no-replay marker survives job TTL, HTTP disconnect and a
+    // restart. No prompts, user paths, image data or credentials in markers.
+    const std::string dir = std::string(kDir) + "/chat-operations";
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    const auto path = dir + "/" + id;
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    return fd >= 0 && ::close(fd) == 0;
+}
 
 // sd-server's activity hooks (server_hooks.h), called around every request's
 // generation. Defined here, in an object of the link and not in an archive:
@@ -1913,6 +2004,7 @@ extern "C" int sd_activity_job_allowed(const char * kind, const char * const * l
 
 extern "C" void sd_activity_job_begin(const char * kind, const char * prompt, int w, int h, int steps) {
     std::printf("ps5sd: request %s, %dx%d, %d steps\n", kind, w, h, steps);
+    if (ps5sd::perf::enabled()) log_memory("before a request");
     g_job_size = (int64_t) w * h;
     g_status.set_progress(0, steps, 0);
     set_phase("Generating", prompt != nullptr && *prompt != '\0' ? prompt : kind);
@@ -1920,6 +2012,18 @@ extern "C" void sd_activity_job_begin(const char * kind, const char * prompt, in
 
 extern "C" void sd_activity_progress(int step, int steps, float secs) {
     on_progress(step, steps, secs, nullptr);
+    // The device and the CPU share the same pool. Sample between phases
+    // without introducing a queue wait or a full scan on every step.
+    if (ps5sd::perf::enabled() && (step == 1 || step == steps)) {
+        try {
+            const PoolFree parts = pool_free(sceKernelGetDirectMemorySize());
+            struct ps5_heap_stats heap = {};
+            ps5_heap_stats(&heap);
+            ps5sd::perf::memory(parts.total, parts.largest, heap.mapped_bytes);
+        } catch (const std::bad_alloc&) {
+            // Diagnostics must not turn a successful step into an OOM.
+        }
+    }
 }
 
 // The image being denoised, for the screen's live preview; only called when
@@ -2117,13 +2221,14 @@ bool set_api_key(bool on, std::string & error) {
 //                       variants of a model (ModelLibrary::create_preset).
 //   console (GET)       the console's temperature, power, fan and load, now,
 //                       the last 2 minutes and the last hour (console_stats.hpp).
-// GET docs/<name>: docs/MODELS.md or docs/API.md, which the title carries,
+// GET docs/<name>: the packaged guides and measurement protocol,
 // for the web UI's Help tab, and openapi.json (GET openapi.json).
 int doc_request(const std::string & name, char ** out_body, size_t * out_len, const char ** content_type) {
     std::string out;
     int         status = 404;
     *content_type      = "application/json";
-    if (name == "MODELS.md" || name == "API.md" || name == "openapi.json") {
+    if (name == "MODELS.md" || name == "API.md" || name == "KLEIN-PERF.md" ||
+        name == "PKG-LIBRARY.md" || name == "openapi.json") {
         std::ifstream      in(std::string(kDocs) + "/" + name, std::ios::binary);
         std::ostringstream text;
         text << in.rdbuf();
@@ -2482,6 +2587,11 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
     } else if (m == "GET" && p == "models") {
         const auto active = read_lines(kModel);
         out    = models_json(library(), active.empty() ? "" : active[0], loaded_id(), g_switching, g_standby && !g_switching);
+        if (ps5sd::chat::enabled()) {
+            auto state = nlohmann::json::parse(out);
+            state["chat_visit"] = ps5sd::sha256_hex(ps5sd::chat::visit);
+            out = state.dump();
+        }
         status = 200;
     } else if (m == "POST" && p == "models/active") {
         const std::string id = id_from_json(std::string(body, body_len));
@@ -2729,10 +2839,28 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
             out    = error_json(error);
             status = 400;
         } else {
-            ModelEntry        entry;
-            std::string       ignored;
-            const std::string id = loaded_id();
-            q.family             = !id.empty() && library().find(id, entry, ignored) ? model_family(entry) : "";
+            const auto args = loaded_args();
+            const auto weights = model_weights(args);
+            q.inspected = true;
+            q.family = weights.file.empty() ? "" : net_family(weights.file);
+            q.stored_type = weights.file.empty() ? "" : net_precision(weights.file);
+            q.requested_type = weights.requested_type;
+            q.disk = weights.disk;
+            for (const auto & pair : weight_files(args)) {
+                const auto & file = pair.second;
+                // Tokenizers can be directories or JSON. Never parse their contents as tensors.
+                const bool header = pair.first != "tokenizer" && !file.empty();
+                q.files.push_back({ pair.first, header ? net_precision(file) : "", regular_file_bytes(file), pkg::inside(file) });
+            }
+            for (const auto & name : q.loras) {
+                const auto bundled = pkg::packaged(name, true);
+                const auto file = bundled.empty() ? lora_path_in(loras_dir(), name) : bundled.string();
+                q.files.push_back({ "lora", "", regular_file_bytes(file), !bundled.empty() });
+            }
+            q.pool_bytes = sceKernelGetDirectMemorySize();
+            const auto free = pool_free(q.pool_bytes);
+            q.pool_free = free.total;
+            q.largest_free = free.largest;
             q.largest_ok         = g_largest_ok;
             q.other_model_before = g_model_loads > 1;
             // LoRAs that leave too little memory: the run would not start (sd_activity_job_allowed)
@@ -3098,6 +3226,7 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
 }
 
 int main(int, char **) {
+    const uint64_t process_start = ps5sd::perf::now();
     mkdir(kDir, 0777);
     for (const char * dir : { kEmbeddings, kPresets, kUpscalers, kTags }) {
         mkdir(dir, 0777);  // uploads, downloads and sd-server's lists expect them
@@ -3162,9 +3291,17 @@ int main(int, char **) {
             known = known || name.rfind(prefix, 0) == 0;
         }
         if (known) {
-            setenv(name.c_str(), line.c_str() + eq + 1, 1);
+            if (setenv(name.c_str(), line.c_str() + eq + 1, 1) == 0) g_tuning.push_back(line);
         }
         std::printf("ps5sd: env %s%s\n", line.c_str(), known ? "" : " (ignored)");
+    }
+    ps5sd::perf::configure(process_start);
+    if (ps5sd::chat::configured()) {
+        constexpr auto visit = "/data/PS5SD/chat-start";
+        const auto token = read_lines(visit);
+        if (token.size() == 1 && ps5sd::chat::valid_id(token.front()) && ::unlink(visit) == 0) {
+            ps5sd::chat::visit = token.front();
+        }
     }
     sd_set_log_callback(on_log, nullptr);
     sd_set_progress_callback(on_progress, nullptr);
@@ -3228,7 +3365,9 @@ int main(int, char **) {
     const bool            once    = oneshot != nullptr && std::string(oneshot) == "1";
     std::function<void()> work    = once ? generate_once : run_server;
     g_worker_busy                 = !once;  // before the first quit check
-    if (!once) {
+    if (!once && !ps5sd::chat::enabled()) {
+        const auto profile_error = ps5sd::klein::install_profile(library());
+        if (!profile_error.empty()) std::printf("ps5sd: Klein preset: %s\n", profile_error.c_str());
         // The model downloader, on its own threads, apart from the server:
         // the queue in downloads.json carries on.
         DownloaderConfig dl;

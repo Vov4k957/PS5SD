@@ -288,7 +288,7 @@ apart, and still silent) or `no ELF loader`. Without it those
 | Route | |
 |---|---|
 | `GET /ps5sd/v1/app/info` | `{"name": "PS5SD", "version": "1.2.1", "sd_cpp": {"version", "commit"}}` |
-| `GET /ps5sd/v1/app/docs/<name>` | `MODELS.md`, `API.md` or `openapi.json` as the title carries them (`text/markdown`, the last `application/json`), for the web UI's Help tab; any other name is a 404 |
+| `GET /ps5sd/v1/app/docs/<name>` | `MODELS.md`, `API.md`, `KLEIN-PERF.md`, `PKG-LIBRARY.md` or `openapi.json` as the title carries them (`text/markdown`, the last `application/json`), for the web UI's Help tab; any other name is a 404 |
 | `GET /ps5sd/v1/app/models` | the library; see below |
 | `GET /ps5sd/v1/app/models/files` | `{"files": [{"path", "bytes", "part", "family", "format"}]}`: every model file in `/data/PS5SD/models` and its subfolders (`path` relative to it), and the tokenizers (`.json` in `tokenizers/`, `part` `tokenizer`), by path. `part`, `family` and `format` as for a model (below). The web UI's Make a preset picks a text encoder and a VAE from these |
 | `POST /ps5sd/v1/app/models/active` | `{"id": "<id>"}`: switch to that entry; the responses are below |
@@ -865,6 +865,47 @@ and does not add the LoRA to the job. NAME may hold any character but a line bre
 ends with a space or `_`; the first `__` ends it. A NAME that matches no LoRA stays as typed. `__lora__` is put
 in last, and leaves out the LoRAs that a `__lora:NAME__` of the same prompt names, also one that came in with
 a collection's entry. Like `__lora__`, it is put in only in the positive prompt.
+
+## Optional Klein measurements and chat
+
+See [Klein measurements](KLEIN-PERF.md) for the opt-in performance field on finished
+image jobs. The optional boolean `klein_9b_components` confirms that exactly
+the three selected weight files match the packaged BF16, Q8_0 and VAE
+layouts. The title checks membership and sizes against the inventory sealed
+on the PC. The flag does not certify distillation, VRAM fit or generation speed.
+The sparse `load_counters` includes discovery before the first load. Missing
+counter names in that map are zero for supported counters.
+
+The fit route accepts reference_count, reference_pixels and init_image
+as hints. It reports per-component role, stored precision, source bytes and package
+membership in weights. It also returns all_packaged, disk_residency, requested_type,
+family_limit_applicable and sampled pool, free and largest memory values. On-disk
+size can differ from live GPU allocation. Unmeasured Klein layouts receive a warning.
+
+With PS5SD_CHAT=1 and PS5SD_PKG_ONLY=1, a laptop can reserve one title launch.
+The startup file `/data/PS5SD/chat-start` must hold one random 32-character lowercase
+hex token. The app consumes it before opening the server. `GET /ps5sd/v1/app/models`
+then includes chat_visit, the upper-case SHA-256 of the token. All writes in that
+launch require X-PS5SD-Visit with the token and the usual API credentials. Only
+preset selection, a fit check, one tagged image and individual chat job cancellation
+are available to this writer. The first claim consumes the visit. Background
+downloads stay paused until an ordinary start. A launch without this handoff retains
+normal web UI access.
+
+`GET /sdcpp/v1/capabilities` advertises ps5sd_chat with schema 1, count 1 and job_prefix
+job_chat_. The laptop supplies ps5sd_chat with operation (32 lowercase hex digits)
+and preset (the currently loaded preset id) on `POST /sdcpp/v1/img_gen`. The tag
+accepts exactly those two keys. Both `batch_count` and `repeat`, when supplied,
+must be the integer 1. Supply a nonblank text prompt without embedded NULs.
+A tagged job rejects `ps5sd_photo`, `edit_id`, `mask`, `mask_id`, `mask_path`,
+`protect_id`, `mask_image`, `ip_adapter_image`, `control_image` and `init_image`.
+Never turn an unsupported masked edit into an ordinary reference edit. Only one
+packaged Klein image is admitted, with at most one native flux2 reference. A job id
+is job_chat_ followed by the operation. Read that id after a lost response and check
+the operation, preset and request_sha256 over the exact UTF-8 body. Never resend an
+uncertain request. Small exclusive markers in `/data/PS5SD/chat-operations` survive
+expiry of a result. They hold no prompt or photo. Expired results cannot be recovered
+from a marker.
 
 ## Jobs: queue and cancel
 

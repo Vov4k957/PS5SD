@@ -1,0 +1,1039 @@
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index c1a203d..d752037 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -50,6 +50,9 @@ public:
+ };
+ 
+ static void preview_callback(int step, int frame_count, sd_image_t* frames, bool is_noisy, void* data) {
++#if defined(__PROSPERO__)
++    ps5sd::perf::Timer preview_timer(ps5sd::perf::preview_us);
++#endif
+     (void)is_noisy;
+     if (frame_count <= 0 || frames == nullptr || frames[0].data == nullptr) {
+         return;
+@@ -125,6 +128,10 @@ static void set_preview_callback(AsyncGenerationJob& job) {
+ 
+ static void update_job_progress(AsyncGenerationJob& job, const char* stage, const char* detail = "", int sample_pass = -1, int64_t completed = 0, int64_t total = 0, const char* unit = "") {
+     std::lock_guard<std::mutex> lock(job.progress_mutex);
++#if defined(__PROSPERO__)
++    job.performance.change(stage);
++    job.performance.sample(completed);
++#endif
+     auto& progress = job.progress;
+     if (sample_pass < 0) {
+         sample_pass = progress.sample_pass;
+@@ -142,6 +149,9 @@ static void update_job_progress(AsyncGenerationJob& job, const char* stage, cons
+ 
+ static void finish_job_progress(AsyncGenerationJob& job) {
+     std::lock_guard<std::mutex> lock(job.progress_mutex);
++#if defined(__PROSPERO__)
++    job.performance.finish();
++#endif
+     job.progress.finished = std::chrono::steady_clock::now();
+ }
+ 
+@@ -312,6 +322,9 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+ 
+     {
+         std::lock_guard<std::mutex> lock(job.progress_mutex);
++#if defined(__PROSPERO__)
++        job.performance.append(result);
++#endif
+         const auto& progress = job.progress;
+         const auto end       = progress.finished == std::chrono::steady_clock::time_point{}
+                                    ? std::chrono::steady_clock::now()
+@@ -467,6 +480,12 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+             job.img_gen.gen_params.seed = base_seed + static_cast<int64_t>(repetition) * seed_step;
+         }
+         sd_img_gen_params_t params = job.img_gen.to_sd_img_gen_params_t();
++#if defined(__PROSPERO__)
++        if (ps5sd::perf::enabled()) {
++            std::lock_guard<std::mutex> progress(job.progress_mutex);
++            job.performance.input(params);
++        }
++#endif
+ 
+         SDImageVec results;
+         ActivityJob activity("img_gen", job.img_gen.gen_params);
+@@ -485,6 +504,9 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+             for (int attempt = 1;; ++attempt) {
+                 sd_image_generation_result_t* generated = nullptr;
+                 try {
++#if defined(__PROSPERO__)
++                    ps5sd::perf::add(ps5sd::perf::attempts);
++#endif
+                     generate_image(runtime.sd_ctx, &params, &generated);
+                 } catch (const std::bad_alloc&) {
+                     LOG_ERROR("generate_image: out of memory (std::bad_alloc)");
+@@ -507,12 +529,22 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+             }
+         }
+ 
++#if defined(__PROSPERO__)
++        {
++            std::lock_guard<std::mutex> lock(job.progress_mutex);
++            job.performance.change("saving");
++        }
++        ps5sd::perf::Timer save_timer(ps5sd::perf::save_us);
++#endif
+         const int num_results                = results.count();
+         const std::vector<std::string> saved = job.cancel_requested.load() ? std::vector<std::string>()
+                                                                            : save_output_images(*runtime.svr_params, results, runtime.ctx_params,
+                                                                                                 &job.img_gen.gen_params, job.img_gen.temporary,
+                                                                                                 &job.img_gen.prompt_template);
+         activity.finish(!job.cancel_requested.load() && num_results > 0, saved_paths(saved));
++#if defined(__PROSPERO__)
++        save_timer.stop();
++#endif
+         if (job.cancel_requested.load() || num_results <= 0) {
+             error_message = sd_server_failure_reason("generate_image returned no results");
+             return false;
+@@ -528,6 +560,9 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+         output_images.clear();
+         output_info = json::array();
+         update_job_progress(job, "encoding", "image", -1, 0, num_results, "images");
++#if defined(__PROSPERO__)
++        ps5sd::perf::Timer encode_timer(ps5sd::perf::encode_us);
++#endif
+         for (int i = 0; i < num_results; ++i) {
+             if (results[i].data == nullptr) {
+                 continue;
+@@ -551,6 +586,9 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+             update_job_progress(job, "encoding", "image", -1, i + 1, num_results, "images");
+         }
+ 
++#if defined(__PROSPERO__)
++        encode_timer.stop();
++#endif
+         if (output_images.empty()) {
+             error_message = "generate_image returned empty encoded outputs";
+             return false;
+@@ -773,6 +811,12 @@ void async_job_worker(ServerRuntime& runtime) {
+             job             = it->second;
+             job->status     = AsyncJobStatus::Generating;
+             job->started_at = unix_timestamp_now_ms();
++#if defined(__PROSPERO__)
++            if (job->kind == AsyncJobKind::ImgGen) {
++                std::lock_guard<std::mutex> progress(job->progress_mutex);
++                job->performance.begin();
++            }
++#endif
+             update_job_progress(*job, "waiting");
+         }
+         sd_events_notify();
+diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
+index 01c2f72..2af89f2 100644
+--- a/examples/server/async_jobs.h
++++ b/examples/server/async_jobs.h
+@@ -14,6 +14,9 @@
+ 
+ 
+ #include "runtime.h"
++#if defined(__PROSPERO__)
++#include "app/ps5sd_job_perf.hpp"
++#endif
+ 
+ enum class AsyncJobKind {
+     ImgGen,
+@@ -87,6 +90,9 @@ struct AsyncGenerationJob {
+     std::string error_message;
+     mutable std::mutex progress_mutex;
+     AsyncJobProgress progress;
++#if defined(__PROSPERO__)
++    ps5sd::perf::JobReport performance;
++#endif
+     mutable std::mutex preview_mutex;
+     std::string preview_b64;
+     int preview_pass          = 0;
+diff --git a/src/conditioning/conditioning_cache.h b/src/conditioning/conditioning_cache.h
+index 34648c9..59fe46c 100644
+--- a/src/conditioning/conditioning_cache.h
++++ b/src/conditioning/conditioning_cache.h
+@@ -1,5 +1,10 @@
+ #ifndef __SD_CONDITIONING_CONDITIONING_CACHE_H__
+ #define __SD_CONDITIONING_CONDITIONING_CACHE_H__
++#if defined(__PROSPERO__)
++#include "app/ps5sd_perf.hpp"
++#include "app/photo_cache.hpp"
++#include "app/klein_condition.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <list>
+@@ -49,7 +54,8 @@ class ConditioningCache {
+                             r.pass_to_vlm, r.pass_to_dit, r.ref_index_mode,
+                             r.force_ref_timestep_zero, r.resize_before_vae, r.vae_input_max_pixels,
+                             r.vlm_resize_mode, r.vlm_min_size, r.vlm_max_size, r.resize_vae_to_target,
+-                            r.ref_image_size);
++                            r.resize_single_ref_to_target, r.vae_size_buckets, r.vae_center_crop,
++                            r.vlm_use_vae_input, r.ref_image_size);
+         };
+         if (fields(a) != fields(b) ||
+             (a.ref_images == nullptr) != (b.ref_images == nullptr) ||
+@@ -71,6 +77,11 @@ class ConditioningCache {
+     }
+ 
+ public:
++#if defined(__PROSPERO__)
++    // Also cover a runner rebuilt at the same address. Do not reference
++    // another static object's mutex from a title shutdown destructor.
++    ConditioningCache() { ps5sd::photo_cache().clear(); }
++#endif
+     void set_capacity(size_t capacity) {
+         capacity_ = capacity;
+         while (entries_.size() > capacity_) {
+@@ -79,21 +90,66 @@ public:
+     }
+ 
+     void clear() {
++#if defined(__PROSPERO__)
++        ps5sd::photo_cache().clear();
++#endif
+         entries_.clear();
+     }
+ 
+-    SDCondition get(Conditioner& conditioner, int n_threads, const ConditionerParams& params) {
++    SDCondition get(Conditioner& conditioner, int n_threads, const ConditionerParams& params, bool persist = false) {
+         if (capacity_ == 0) {
+             return conditioner.get_learned_condition(n_threads, params);
+         }
+         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+             if (same_params(it->params, params)) {
+                 entries_.splice(entries_.begin(), entries_, it);
++#if defined(__PROSPERO__)
++                ps5sd::perf::add(ps5sd::perf::condition_hits);
++#endif
+                 LOG_INFO("conditioning cache hit");
+                 return entries_.front().condition;
+             }
+         }
+-        auto condition = conditioner.get_learned_condition(n_threads, params);
++        SDCondition condition;
++#if defined(__PROSPERO__)
++        ps5sd::perf::add(ps5sd::perf::condition_misses);
++        ps5sd::klein::Key key{};
++        const auto& r = params.ref_image_params;
++        const bool disk = persist && ps5sd::klein::make_key(params.text,
++            {n_threads, params.clip_skip, params.width, params.height, params.zero_out_masked,
++             r.pass_to_vlm, r.pass_to_dit, static_cast<int>(r.ref_index_mode), r.force_ref_timestep_zero,
++             r.resize_before_vae, r.vae_input_max_pixels, static_cast<int>(r.vlm_resize_mode), r.vlm_min_size,
++             r.vlm_max_size, r.resize_vae_to_target, r.resize_single_ref_to_target, r.vae_size_buckets,
++             r.vae_center_crop, r.vlm_use_vae_input, static_cast<int>(r.ref_image_size)}, key);
++        if (disk) {
++            ps5sd::perf::Timer timer(ps5sd::perf::disk_condition_us);
++            std::vector<int64_t> shape;
++            std::vector<float> raw;
++            if (ps5sd::klein::load(key, shape, raw)) {
++                condition.c_crossattn = sd::Tensor<float>(std::move(shape), std::move(raw));
++                ps5sd::perf::add(ps5sd::perf::disk_condition_hits);
++            } else {
++                ps5sd::perf::add(ps5sd::perf::disk_condition_misses);
++            }
++        }
++#else
++        (void)persist;
++#endif
++        if (condition.empty()) {
++            condition = conditioner.get_learned_condition(n_threads, params);
++#if defined(__PROSPERO__)
++            // Only a complete, single-tensor Klein result is representable.
++            if (disk && !condition.c_crossattn.empty() && condition.c_vector.empty() && condition.c_concat.empty() &&
++                condition.c_t5_ids.empty() && condition.c_t5_weights.empty() && condition.c_input_ids.empty() &&
++                condition.c_position_ids.empty() && condition.c_token_types.empty() && condition.c_vinput_mask.empty() &&
++                condition.c_image_embeds.empty() && condition.c_ref_images.empty() && condition.c_ref_audios.empty() &&
++                condition.c_reference_blocks.empty() && condition.extra_c_crossattns.empty()) {
++                ps5sd::perf::Timer timer(ps5sd::perf::disk_condition_us);
++                if (ps5sd::klein::save(key, condition.c_crossattn.shape(), condition.c_crossattn.values()))
++                    ps5sd::perf::add(ps5sd::perf::disk_condition_stores);
++            }
++#endif
++        }
+         if (!condition.empty()) {
+             if (entries_.size() == capacity_) {
+                 entries_.pop_back();
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index 98972b3..7caade9 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -1,4 +1,9 @@
+ #include "core/execution_engine.h"
++#if defined(__PROSPERO__)
++#include "app/ps5sd_perf.hpp"
++#include "app/photo_cache.hpp"
++extern "C" bool ps5sd_weights_trim(bool idle_only);
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -657,9 +662,17 @@ namespace sd {
+                 }
+                 return ready;
+             };
++#if defined(__PROSPERO__)
++            ps5sd::perf::add(ps5sd::perf::segments);
++            ps5sd::perf::record('S', 0, index, plan.segments.size());
++            ps5sd::perf::Timer preparing(ps5sd::perf::weight_prepare_us);
++#endif
+             if (!weights.segment_start(index, ensure_capacity)) {
+                 return fail_before_run("weight preparation");
+             }
++#if defined(__PROSPERO__)
++            preparing.stop();
++#endif
+             // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
+             if (!session_.workspace_.prepare(measurement)) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+@@ -695,9 +708,15 @@ namespace sd {
+             }
+             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
+                       index + 1, plan.segments.size(), segment.group_name.c_str());
++#if defined(__PROSPERO__)
++            ps5sd::perf::Timer running(ps5sd::perf::segment_run_us);
++#endif
+             if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
+                 return fail_segment("execution");
+             }
++#if defined(__PROSPERO__)
++            running.stop();
++#endif
+             auto cache_status = session_.cache_.capture(segment_graph);
+             if (cache_status == GGML_STATUS_SUCCESS) {
+                 cache_status = session_.cut_cache_.capture(graph, segment, task_.description.c_str());
+@@ -860,12 +879,19 @@ namespace sd {
+         GGML_ASSERT(&manager == manager_);
+         auto capacity      = [&]() { return manager.inspect_compute_backend_capacity(request, required_params); };
+         const auto initial = capacity();
++#if defined(__PROSPERO__)
++        if (initial.valid) ps5sd::perf::capacity(initial.available_device_bytes, request.runtime_peak_bytes());
++#endif
+         if (!initial.valid) {
+             return false;
+         }
+         if (initial.fits()) {
+             return true;
+         }
++#if defined(__PROSPERO__)
++        ps5sd::perf::Timer reclaim(ps5sd::perf::reclaim_us);
++        const bool phase_memory = ps5sd::perf::memory_policy();
++#endif
+         for (auto& entry : sessions_) {
+             auto& session = *entry.second;
+             if (session.owner_id() != request.owner_id && session.workspace_.release()) {
+@@ -875,6 +901,27 @@ namespace sd {
+                 }
+             }
+         }
++#if defined(__PROSPERO__)
++        // CPU/APR buffers free physical memory, never model budget. Avoid
++        // discarding them on an accounting limit alone, and do not wait
++        // for an outstanding read to keep the current segment resident.
++        auto reclaim_idle = [&]() {
++            auto available = capacity();
++            if (available.fits()) return true;
++            if (!available.valid || available.required_device_bytes <= available.available_device_bytes) return false;
++            if (ps5sd_weights_trim(true)) {
++                available = capacity();
++                if (available.fits(true)) return true;
++                if (available.required_device_bytes <= available.available_device_bytes) return false;
++            }
++            if (ps5sd::photo_cache().clear()) {
++                ps5sd::perf::add(ps5sd::perf::cache_trims);
++                return capacity().fits(true);
++            }
++            return false;
++        };
++        if (phase_memory && reclaim_idle()) return true;
++#endif
+         auto protected_weights = protected_params;
+         protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
+         auto candidates = manager.evictable_compute_backend_blocks(request.compute_backend, protected_weights);
+@@ -882,6 +929,14 @@ namespace sd {
+         for (size_t index = 0; index < preferred_eviction_order.size(); ++index) {
+             for (auto* tensor : preferred_eviction_order[index]) {
+                 auto* weight = manager.resolve_param_tensor(tensor);
++#if defined(__PROSPERO__)
++                // Reverse next-use order. A shared allocation follows its nearest
++                // future use. Zero is reserved for weights outside this graph.
++                if (phase_memory) {
++                    preferred_positions[weight != nullptr ? weight : tensor] = index + 1;
++                    continue;
++                }
++#endif
+                 preferred_positions.emplace(weight != nullptr ? weight : tensor, index);
+             }
+         }
+@@ -891,6 +946,9 @@ namespace sd {
+             for (auto* tensor : block.tensors) {
+                 const auto found = preferred_positions.find(tensor);
+                 if (found == preferred_positions.end()) {
++#if defined(__PROSPERO__)
++                    if (phase_memory) continue;
++#endif
+                     return SIZE_MAX;
+                 }
+                 position = std::max(position, found->second);
+@@ -913,10 +971,23 @@ namespace sd {
+             return lhs.last_use_epoch < rhs.last_use_epoch;
+         });
+         for (const auto& block : candidates) {
+-            if (manager.evict_compute_backend_block(block) && capacity().fits(true)) {
+-                return true;
++            if (manager.evict_compute_backend_block(block)) {
++#if defined(__PROSPERO__)
++                ps5sd::perf::add(ps5sd::perf::evicted_blocks);
++                ps5sd::perf::add(ps5sd::perf::evicted_bytes, block.bytes);
++#endif
++                if (capacity().fits(true)) return true;
+             }
+         }
++#if defined(__PROSPERO__)
++        if (phase_memory || ps5sd::perf::segment_reads() || ps5sd::perf::flag("PS5SD_PHOTO_CACHE")) {
++            const auto need = capacity();
++            if (need.valid && need.required_device_bytes > need.available_device_bytes) {
++                if (ps5sd::photo_cache().clear()) ps5sd::perf::add(ps5sd::perf::cache_trims);
++                if (phase_memory || ps5sd::perf::segment_reads()) ps5sd_weights_trim(false);
++            }
++        }
++#endif
+         auto available = capacity();
+         if (available.fits(true)) {
+             return true;
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+index 2df9a89..41f934b 100644
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -1,4 +1,8 @@
+ #include "core/segment_weight_pipeline.h"
++#if defined(__PROSPERO__)
++#include "app/ps5sd_perf.hpp"
++extern "C" void ps5sd_weights_end(uintptr_t);
++#endif
+ 
+ #include <utility>
+ 
+@@ -43,6 +47,9 @@ namespace sd {
+     }
+ 
+     SegmentWeightPipeline::~SegmentWeightPipeline() {
++#if defined(__PROSPERO__)
++        ps5sd_weights_end(reinterpret_cast<uintptr_t>(this));
++#endif
+         segment_end();
+         clear();
+     }
+@@ -56,7 +63,21 @@ namespace sd {
+         return SIZE_MAX;
+     }
+ 
+-    std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order() const {
++    std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order(size_t segment_index) const {
++#if defined(__PROSPERO__)
++        if (ps5sd::perf::memory_policy() && segment_index < segment_params_.size()) {
++            // Evict the farthest next use first, including wrap to the next
++            // denoising step. The manager still protects pinned/active tensors.
++            std::vector<std::vector<ggml_tensor*>> order;
++            order.reserve(segment_params_.size());
++            for (size_t i = 0; i < segment_params_.size(); ++i) {
++                order.push_back(segment_params_[(segment_index + segment_params_.size() - 1 - i) % segment_params_.size()]);
++            }
++            return order;
++        }
++#else
++        (void)segment_index;
++#endif
+         return {segment_params_.rbegin(), segment_params_.rend()};
+     }
+ 
+@@ -94,7 +115,7 @@ namespace sd {
+         protected_params.insert(protected_params.end(), queued_params_.begin(), queued_params_.end());
+         for (const auto& request : requests) {
+             if (!manager->ensure_compute_backend_capacity(request, segment_params_[segment_index],
+-                                                          preferred_eviction_order(), protected_params)) {
++                                                          preferred_eviction_order(segment_index), protected_params)) {
+                 return false;
+             }
+         }
+@@ -128,6 +149,21 @@ namespace sd {
+     void SegmentWeightPipeline::enqueue_next(
+         size_t segment_index,
+         const DeviceMemoryRequest& request) {
++#if defined(__PROSPERO__)
++        if (ps5sd::perf::segment_reads()) {
++            const size_t next = next_parameter_segment(segment_index);
++            if (next != SIZE_MAX) {
++                if (auto manager = residency_manager_.lock()) {
++                    try {
++                        manager->hint_disk_weights(reinterpret_cast<uintptr_t>(this), segment_params_[next]);
++                    } catch (const std::bad_alloc&) {
++                        // A failed optimization must not fail the graph.
++                        ps5sd::perf::add(ps5sd::perf::apr_fallbacks);
++                    }
++                }
++            }
++        }
++#endif
+         if (!enabled_ || queued_segment_ != SIZE_MAX) {
+             return;
+         }
+@@ -173,7 +209,7 @@ namespace sd {
+         protected_params.insert(protected_params.end(), params.begin(), params.end());
+         if (!manager->ensure_compute_backend_capacity(backend_request,
+                                                       params,
+-                                                      preferred_eviction_order(),
++                                                      preferred_eviction_order(next_segment),
+                                                       protected_params)) {
+             disable();
+             return;
+diff --git a/src/core/segment_weight_pipeline.h b/src/core/segment_weight_pipeline.h
+index 67949ed..ef424f3 100644
+--- a/src/core/segment_weight_pipeline.h
++++ b/src/core/segment_weight_pipeline.h
+@@ -32,7 +32,7 @@ namespace sd {
+         bool enabled_          = true;
+ 
+         size_t next_parameter_segment(size_t segment_index) const;
+-        std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
++        std::vector<std::vector<ggml_tensor*>> preferred_eviction_order(size_t segment_index) const;
+         void disable();
+         void activate(size_t segment_index);
+         void clear();
+diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
+index 7317410..97d9993 100644
+--- a/src/device_residency_manager.h
++++ b/src/device_residency_manager.h
+@@ -77,6 +77,9 @@ public:
+     std::shared_ptr<sd::ExecutionEngine> execution_engine();
+ 
+     virtual bool segmented_compute_enabled() const          = 0;
++#if defined(__PROSPERO__)
++    virtual void hint_disk_weights(uintptr_t, const std::vector<ggml_tensor*>&) const {}
++#endif
+     virtual bool prefetch_enabled() const                   = 0;
+     virtual void register_runtime_owner(uintptr_t owner_id) = 0;
+     virtual void remove_runtime_owner(uintptr_t owner_id)   = 0;
+diff --git a/src/model/te/llm.hpp b/src/model/te/llm.hpp
+index 1048a02..d6b6934 100644
+--- a/src/model/te/llm.hpp
++++ b/src/model/te/llm.hpp
+@@ -8,6 +8,8 @@
+ #include <cerrno>
+ #include <fcntl.h>
+ #include <unistd.h>
++#include "app/klein_rows.hpp"
++#include "app/ps5sd_perf.hpp"
+ #endif
+ #include <cinttypes>
+ #include <cmath>
+@@ -2092,7 +2094,19 @@ namespace LLM {
+             }
+ 
+             sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".prelude", "x");
+-            for (int i = 0; i < num_layers; i++) {
++            int64_t graph_layers = num_layers;
++#if defined(__PROSPERO__)
++            // Klein consumes exactly these three activations. Later blocks and
++            // the final norm are unreachable from the returned concatenation.
++            // Avoid constructing them. No change to the reachable graph.
++            if (config.arch == LLMArch::QWEN3 && !return_all_hidden_states && num_layers > 27 &&
++                out_layers.size() == 3 && out_layers.count(9) && out_layers.count(18) &&
++                out_layers.count(27) && deepstack_image_embeds.empty() && ps5sd::perf::flag("PS5SD_KLEIN_TE")) {
++                graph_layers = 27;
++                ps5sd::perf::add(ps5sd::perf::te_unused_layers, num_layers - graph_layers);
++            }
++#endif
++            for (int i = 0; i < graph_layers; i++) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["layers." + std::to_string(i)]);
+ 
+                 x = block->forward(ctx, x, input_pos, attention_mask, sliding_attention_mask, image_mask, rope_cos, rope_sin);
+@@ -2112,7 +2126,7 @@ namespace LLM {
+                 }
+             }
+ 
+-            auto normed_x = norm == nullptr ? x : norm->forward(ctx, x);
++            auto normed_x = norm == nullptr || graph_layers != num_layers ? x : norm->forward(ctx, x);
+             if (return_all_hidden_states) {
+                 intermediate_outputs.push_back(normed_x);
+                 x = intermediate_outputs[0];
+@@ -2516,6 +2530,7 @@ namespace LLM {
+ #if defined(__PROSPERO__)
+         std::vector<uint8_t> compact_table;
+         std::vector<int32_t> compact_ids;
++        ps5sd::KleinRows klein_rows;
+ #endif
+         ggml_tensor* token_input(const sd::Tensor<int32_t>& tokens) {
+ #if defined(__PROSPERO__)
+@@ -2535,18 +2550,29 @@ namespace LLM {
+                 struct File {
+                     int fd;
+                     ~File() { if (fd >= 0) ::close(fd); }
+-                } file{::open(config.rows_path.c_str(), O_RDONLY)};
+-                if (file.fd < 0) throw std::runtime_error("cannot open token table");
+-                for (auto pair : slots) {
+-                    const uint64_t off = config.rows_offset + stride * (uint64_t)pair.first;
+-                    for (size_t n = 0; n < stride;) {
+-                        const auto got = ::pread(file.fd, compact_table.data() + stride * pair.second + n,
+-                                                 stride - n, (off_t)(off + n));
++                } file{-1};
++                auto read_rows = [&](int32_t token, uint8_t* dst, size_t bytes) {
++                    if (file.fd < 0) file.fd = ::open(config.rows_path.c_str(), O_RDONLY);
++                    if (file.fd < 0) throw std::runtime_error("cannot open token table");
++                    const uint64_t off = config.rows_offset + stride * (uint64_t)token;
++                    ps5sd::perf::Timer row_timer(ps5sd::perf::te_read_us);
++                    for (size_t n = 0; n < bytes;) {
++                        const auto got = ::pread(file.fd, dst + n, bytes - n, (off_t)(off + n));
+                         if (got < 0 && errno == EINTR) continue;
+                         if (got <= 0) throw std::runtime_error("short token row");
+                         n += got;
++                        ps5sd::perf::add(ps5sd::perf::te_read_bytes, got);
++                    }
++                };
++                uint64_t hits = 0;
++                if (!ps5sd::perf::flag("PS5SD_KLEIN_ROWS") ||
++                    !klein_rows.gather(slots, stride, compact_table, read_rows, hits)) {
++                    for (auto pair : slots) {
++                        read_rows(pair.first, compact_table.data() + stride * pair.second, stride);
+                     }
+                 }
++                ps5sd::perf::add(ps5sd::perf::te_unique_rows, slots.size());
++                ps5sd::perf::add(ps5sd::perf::te_row_hits, hits);
+                 auto* rows = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_Q8_0, config.hidden_size, slots.size());
+                 set_backend_tensor_data(rows, compact_table.data());
+                 set_backend_tensor_data(ids, compact_ids.data());
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 28f7295..a20a789 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -34,6 +34,12 @@
+ #if defined(__PROSPERO__)
+ #include <fcntl.h>
+ #include <cerrno>
++#include "app/ps5sd_perf.hpp"
++#include "app/weight_plan.hpp"
++#include "app/load_completion.hpp"
++#include "app/package_files.hpp"
++#include <optional>
++void ps5sd_weights_plan(void*, ps5sd::WeightPlan&&);
+ extern "C" void* ps5sd_vk_weight_ptr(ggml_tensor*);
+ extern "C" void* ps5sd_weights_open(const char*, int);
+ extern "C" bool ps5sd_weights_read(void*, int, char*, size_t, uint64_t);
+@@ -209,7 +215,18 @@ bool ModelLoader::init_from_file(const std::string& file_path, const std::string
+     return add_file(file_path, prefix);
+ }
+ 
++#if defined(__PROSPERO__)
++static bool ps5sd_weight_allowed(const std::string& path) {
++    if (!ps5sd::perf::flag("PS5SD_PKG_ONLY") || ps5sd::pkg::inside(path) || ps5sd::pkg::inside(path, true)) return true;
++    LOG_ERROR("PS5SD_PKG_ONLY refused a model component outside the title");
++    return false;
++}
++
++#endif
+ bool ModelLoader::parse_file(const std::string& file_path, const std::string& prefix) {
++#if defined(__PROSPERO__)
++    if (!ps5sd_weight_allowed(file_path)) return false;
++#endif
+     FileStamp stamp;
+     if (!read_file_stamp(file_path, stamp)) {
+         return false;
+@@ -343,6 +360,9 @@ bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path,
+     }
+ 
+     for (const std::string& shard_path : shard_paths) {
++#if defined(__PROSPERO__)
++        if (!ps5sd_weight_allowed(shard_path)) return false;
++#endif
+         FileStamp stamp;
+         if (!read_file_stamp(shard_path, stamp)) {
+             return false;
+@@ -1229,6 +1249,11 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         std::atomic<bool> failed(false);
+         std::vector<std::thread> workers;
+         std::mutex backend_tensor_set_mutex;
++#if defined(__PROSPERO__)
++        const bool wake = ps5sd::perf::flag("PS5SD_LOAD_WAKE");
++        std::optional<ps5sd::LoadCompletion> completion;
++        if (wake || ps5sd::perf::enabled()) completion.emplace(static_cast<unsigned>(n_threads));
++#endif
+ 
+         for (int i = 0; i < n_threads; ++i) {
+             // PS5SD: an exception ends a std::thread with std::terminate, and with it
+@@ -1276,17 +1301,36 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     void* handle;
+                     ~AprScope() { ps5sd_weights_close(handle); }
+                 } apr{ps5sd_weights_open(file_path.c_str(), fd)};
++                if (apr.handle && n_threads == 1 && ps5sd::perf::segment_reads()) {
++                    try {
++                        ps5sd::WeightPlan plan;
++                        plan.spans.reserve(tensors_to_process.size());
++                        for (const auto* tensor : tensors_to_process) {
++                            if (!plan.add(tensor->offset, tensor->nbytes_to_read())) {
++                                plan.spans.clear();
++                                break;
++                            }
++                        }
++                        plan.merge();
++                        ps5sd_weights_plan(apr.handle, std::move(plan));
++                    } catch (const std::bad_alloc&) {
++                        ps5sd::perf::add(ps5sd::perf::apr_fallbacks);
++                    }
++                }
+ #endif
+                 auto read_file_at = [&](char* buf, size_t n, uint64_t offset) -> bool {
+ #if defined(__PROSPERO__)
+                     if (fd >= 0) {
++                        ps5sd::perf::add(ps5sd::perf::request_bytes, n);
+                         if (apr.handle && ps5sd_weights_read(apr.handle, fd, buf, n, offset)) return true;
++                        ps5sd::perf::Timer pread_timer(ps5sd::perf::pread_us);
+                         for (size_t done = 0; done < n;) {
+                             const ssize_t got = ::pread(fd, buf + done, n - done, (off_t)(offset + done));
+                             if (got < 0 && errno == EINTR) continue;
+                             if (got <= 0) {
+                                 return false;
+                             }
++                            ps5sd::perf::add(ps5sd::perf::pread_bytes, got);
+                             done += (size_t)got;
+                         }
+                         return true;
+@@ -1403,7 +1447,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         !ggml_backend_buffer_is_host(dst_tensor->buffer) &&
+                         tensor_storage.type == dst_tensor->type && !tensor_storage.is_f64 && !tensor_storage.is_i64 &&
+                         nbytes_to_read == tensor_storage.nbytes() && nbytes_to_read == ggml_nbytes(dst_tensor) &&
+-                        nbytes_to_read > k_staging_bytes) {
++                        (nbytes_to_read > k_staging_bytes
++#if defined(__PROSPERO__)
++                         || (apr.handle && ps5sd::perf::flag("PS5SD_APR_UMA") &&
++                             ps5sd::perf::flag("PS5SD_APR_UMA_SMALL"))
++#endif
++                        )) {
+                         char* mapped = nullptr;
+ #if defined(__PROSPERO__)
+                         const char* uma = std::getenv("PS5SD_APR_UMA");
+@@ -1412,7 +1461,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                             if (mapped) LOG_VERBOSE("APRLOAD mapped %zu bytes", nbytes_to_read);
+                         }
+ #endif
+-                        if (!mapped) staging_buffer.resize(k_staging_bytes);
++                        if (!mapped) staging_buffer.resize(std::min(k_staging_bytes, nbytes_to_read));
++#if defined(__PROSPERO__)
++                        else {
++                            ps5sd::perf::add(ps5sd::perf::uma_bytes, nbytes_to_read);
++                            if (nbytes_to_read <= k_staging_bytes)
++                                ps5sd::perf::add(ps5sd::perf::uma_small_bytes, nbytes_to_read);
++                        }
++#endif
+                         bool piece_failed = false;
+                         for (size_t done = 0; done < nbytes_to_read && !piece_failed;) {
+                             const size_t n = std::min(k_staging_bytes, nbytes_to_read - done);
+@@ -1432,6 +1488,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                             t0 = ggml_time_ms();
+                             if (!mapped) {
+                                 std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
++#if defined(__PROSPERO__)
++                                ps5sd::perf::Timer upload_timer(ps5sd::perf::backend_copy_us);
++                                ps5sd::perf::add(ps5sd::perf::backend_copy_bytes, n);
++#endif
+                                 ggml_backend_tensor_set(dst_tensor, buf, done, n);
+                             }
+                             t1 = ggml_time_ms();
+@@ -1485,6 +1545,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     read_time_ms.fetch_add(t1 - t0);
+ 
+                     t0 = ggml_time_ms();
++#if defined(__PROSPERO__)
++                    const bool converting = tensor_storage.is_f64 || tensor_storage.is_i64 ||
++                                            tensor_storage.type != dst_tensor->type ||
++                                            tensor_storage.nbytes() != nbytes_to_read;
++                    const uint64_t convert_start = converting && ps5sd::perf::enabled() ? ps5sd::perf::now() : 0;
++#endif
+                     if (tensor_storage.is_f64) {
+                         f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
+                     } else if (tensor_storage.is_i64) {
+@@ -1516,11 +1582,21 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     }
+                     t1 = ggml_time_ms();
+                     convert_time_ms.fetch_add(t1 - t0);
++#if defined(__PROSPERO__)
++                    if (convert_start) {
++                        ps5sd::perf::add(ps5sd::perf::convert_us, ps5sd::perf::now() - convert_start);
++                        ps5sd::perf::add(ps5sd::perf::convert_bytes, nbytes_to_read);
++                    }
++#endif
+ 
+                     if (dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                         t0 = ggml_time_ms();
+ 
+                         std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
++#if defined(__PROSPERO__)
++                        ps5sd::perf::Timer upload_timer(ps5sd::perf::backend_copy_us);
++                        ps5sd::perf::add(ps5sd::perf::backend_copy_bytes, ggml_nbytes(dst_tensor));
++#endif
+                         ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
+ 
+                         t1 = ggml_time_ms();
+@@ -1542,6 +1618,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                   LOG_ERROR("loading tensors from '%s' failed: %s", file_path.c_str(), error.what());
+                   failed = true;
+               }
++#if defined(__PROSPERO__)
++              if (completion) completion->finish(ps5sd::perf::enabled() ? ps5sd::perf::now() : 0);
++#endif
+             });
+         }
+ 
+@@ -1558,12 +1637,28 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                       bytes_processed.load(),
+                                       elapsed_seconds);
+             }
+-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
++            const auto period = std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200);
++#if defined(__PROSPERO__)
++            if (wake) {
++                // A silent reload needs no progress timer. Join immediately.
++                // Otherwise keep the normal reporting cadence until notified.
++                if (!log_progress || completion->wait(period)) break;
++                continue;
++            }
++#endif
++            std::this_thread::sleep_for(period);
+         }
+ 
+         for (auto& w : workers) {
+             w.join();
+         }
++#if defined(__PROSPERO__)
++        if (ps5sd::perf::enabled()) {
++            ps5sd::perf::add(ps5sd::perf::load_groups);
++            if (wake) ps5sd::perf::add(ps5sd::perf::load_wake_groups);
++            ps5sd::perf::add(ps5sd::perf::load_join_tail_us, completion->tail_us(ps5sd::perf::now()));
++        }
++#endif
+ 
+         if (failed) {
+             success = false;
+diff --git a/src/model_loader.h b/src/model_loader.h
+index aae3590..b3470a2 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -100,6 +100,11 @@ protected:
+ 
+ public:
+     ModelLoader();
++#if defined(__PROSPERO__)
++    const std::string* storage_path(size_t index) const {
++        return index < file_paths_.size() ? &file_paths_[index] : nullptr;
++    }
++#endif
+ 
+     bool add_file(const std::string& path, const std::string& prefix = "", FileId* id = nullptr, bool force = false, FileScope scope = FileScope::Catalog);
+     bool del_file(FileId id);
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index bfdf262..6ef355b 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -1714,6 +1714,39 @@ void ModelManager::evict_compute_backend_params(const std::vector<ggml_tensor*>&
+     }
+     release_params_storage_blocks(false, &target_states);
+ }
++#if defined(__PROSPERO__)
++#include "app/weight_plan.hpp"
++extern "C" void ps5sd_weights_hint(uintptr_t, const char*, uint64_t, uint64_t);
++
++// Disk on the PS5 shares the compute backend. A backend-to-backend prefetch
++// cannot help here. Hint only the first raw span that load_tensors will need.
++// No destination tensors are allocated, pinned or marked resident by a hint.
++void ModelManager::hint_disk_weights(uintptr_t owner, const std::vector<ggml_tensor*>& tensors) const {
++    if (enable_mmap_ || !prefetch_enabled()) return;
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(tensors, states)) return;
++    size_t file = SIZE_MAX;
++    ps5sd::WeightPlan plan;
++    for (const auto* state : states) {
++        if (!state || state->loaded_to_params_backend || state->staged_to_compute_backend ||
++            state->residency_mode != ResidencyMode::Disk || state->source_file != 0 ||
++            state->sources.size() != 1 || should_ignore(*state) || is_optional_missing_tensor(state->name)) continue;
++        const auto& source = state->sources.front();
++        if (source.index_in_zip >= 0 || source.file_index > file) continue;
++        if (source.file_index != file) {
++            file = source.file_index;
++            plan.spans.clear();
++        }
++        if (!plan.add(source.offset, source.nbytes_to_read())) return;
++    }
++    const auto* path = model_loader_.storage_path(file);
++    if (!path || plan.spans.empty()) return;
++    plan.merge();
++    const auto& first = plan.spans.front();
++    ps5sd_weights_hint(owner, path->c_str(), first.at, first.end - first.at);
++}
++
++#endif
+ WeightResidencyInfo ModelManager::inspect_compute_backend_params(
+     const std::vector<ggml_tensor*>& tensors) const {
+     WeightResidencyInfo info;
+diff --git a/src/model_manager.h b/src/model_manager.h
+index f592a63..6cb5004 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -273,6 +273,9 @@ public:
+     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
+                                        const std::vector<ggml_tensor*>& required_params) const override;
+     bool segmented_compute_enabled() const override { return !segmented_compute_disabled_; }
++#if defined(__PROSPERO__)
++    void hint_disk_weights(uintptr_t owner, const std::vector<ggml_tensor*>& tensors) const override;
++#endif
+     bool prefetch_enabled() const override { return !prefetch_disabled_; }
+     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+     void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 5666680..127f944 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -1,4 +1,7 @@
+ #include "diffusion_engine.h"
++#if defined(__PROSPERO__)
++#include "app/ps5sd_perf.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -1874,8 +1877,16 @@ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_coun
+     return true;
+ }
+ 
+-SDCondition StableDiffusionGGML::get_learned_condition(const ConditionerParams& params) {
+-    return conditioning_cache_->get(*cond_stage_model, n_threads, params);
++SDCondition StableDiffusionGGML::get_learned_condition(const ConditionerParams& params, bool primary_text) {
++    bool persist = false;
++#if defined(__PROSPERO__)
++    persist = primary_text && version == VERSION_FLUX2_KLEIN && ps5sd::perf::flag("PS5SD_KLEIN_CONDITION") &&
++              config_ && config_->embeddings.empty() && conditioning_loras_.empty() && generation_extensions.empty() &&
++              !ip_adapter && params.ref_images == nullptr && params.minimax_h3_references == nullptr;
++#else
++    (void)primary_text;
++#endif
++    return conditioning_cache_->get(*cond_stage_model, n_threads, params, persist);
+ }
+ 
+ void StableDiffusionGGML::reset_generation_extensions() {
+@@ -3017,9 +3028,42 @@ int StableDiffusionGGML::align_video_frames(int frames) {
+     return latent_frames_to_video_frames(video_frames_to_latent_frames(frames));
+ }
+ 
+-sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<float>& x) {
++sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<float>& x, bool reference) {
+     generation_progress.report("vae_encode");
+-    auto latents = first_stage_model->encode(n_threads, x, vae_tiling_params, circular_x, circular_y);
++#if defined(__PROSPERO__)
++    ps5sd::perf::Timer encode_timer(ps5sd::perf::vae_encode_us);
++#endif
++    sd::Tensor<float> latents;
++#if defined(__PROSPERO__)
++    const auto& t = vae_tiling_params;
++    const bool cacheable = reference && ps5sd::perf::flag("PS5SD_PHOTO_CACHE") &&
++                           version == VERSION_FLUX2_KLEIN &&
++                           (!t.extra_tiling_args || !*t.extra_tiling_args);
++    if (cacheable) {
++        const ps5sd::PhotoKey key{this, first_stage_model.get(), model_manager->loader().revision(),
++                                  static_cast<int>(version), n_threads, circular_x, circular_y,
++                                  t.enabled, t.temporal_tiling, t.tile_size_w, t.tile_size_h,
++                                  t.target_overlap, t.rel_size_w, t.rel_size_h};
++        uint64_t cost_us = 0;
++        if (ps5sd::photo_cache().get(key, x, latents, cost_us)) {
++            ps5sd::perf::add(ps5sd::perf::photo_hits);
++            ps5sd::perf::add(ps5sd::perf::photo_saved_us, cost_us);
++        } else {
++            ps5sd::perf::add(ps5sd::perf::photo_misses);
++            const auto start = ps5sd::perf::now();
++            latents = first_stage_model->encode(n_threads, x, vae_tiling_params, circular_x, circular_y);
++            const auto bytes = ps5sd::photo_cache().save(key, x, latents, ps5sd::perf::now() - start);
++            ps5sd::perf::add(ps5sd::perf::photo_kept_bytes, bytes);
++        }
++    } else
++#else
++    (void)reference;
++#endif
++    {
++        latents = first_stage_model->encode(n_threads, x, vae_tiling_params, circular_x, circular_y);
++    }
++    // A hit bypasses only the deterministic encoder. The identical sampling
++    // and diffusion conversions below run on every request, including hits.
+     if (latents.empty()) {
+         return {};
+     }
+@@ -3027,8 +3071,8 @@ sd::Tensor<float> StableDiffusionGGML::encode_to_vae_latents(const sd::Tensor<fl
+     return latents;
+ }
+ 
+-sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float>& x) {
+-    auto latents = encode_to_vae_latents(x);
++sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float>& x, bool reference) {
++    auto latents = encode_to_vae_latents(x, reference);
+     if (latents.empty()) {
+         return {};
+     }
+@@ -3040,6 +3084,9 @@ sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float
+ 
+ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float>& x, bool decode_video) {
+     generation_progress.report("vae_decode");
++#if defined(__PROSPERO__)
++    ps5sd::perf::Timer decode_timer(ps5sd::perf::vae_decode_us);
++#endif
+     if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
+         return sd::ops::clamp((x + 1.f) * 0.5f, 0.0f, 1.0f);
+     }
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index 990a8b6..1dd1cd3 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -388,7 +388,7 @@ public:
+ 
+     bool apply_loras(const sd_lora_t* loras, uint32_t lora_count);
+ 
+-    SDCondition get_learned_condition(const ConditionerParams& params);
++    SDCondition get_learned_condition(const ConditionerParams& params, bool primary_text = false);
+ 
+     void reset_generation_extensions();
+ 
+@@ -503,9 +503,9 @@ public:
+ 
+     int align_video_frames(int frames);
+ 
+-    sd::Tensor<float> encode_to_vae_latents(const sd::Tensor<float>& x);
++    sd::Tensor<float> encode_to_vae_latents(const sd::Tensor<float>& x, bool reference = false);
+ 
+-    sd::Tensor<float> encode_first_stage(const sd::Tensor<float>& x);
++    sd::Tensor<float> encode_first_stage(const sd::Tensor<float>& x, bool reference = false);
+ 
+     sd::Tensor<float> decode_first_stage(const sd::Tensor<float>& x, bool decode_video = false);
+ 
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index fac78c1..b70cb2f 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -421,12 +421,12 @@ namespace sd::pipeline {
+                             resized_ref_img.shape()[1],
+                             resized_ref_img.shape()[0]);
+ 
+-                ref_latent = sd->encode_first_stage(resized_ref_img);
++                ref_latent = sd->encode_first_stage(resized_ref_img, ref_images.size() == 1);
+                 if (ref_image_params.vlm_use_vae_input) {
+                     ref_images[i] = std::move(resized_ref_img);
+                 }
+             } else {
+-                ref_latent = sd->encode_first_stage(ref_images[i]);
++                ref_latent = sd->encode_first_stage(ref_images[i], ref_images.size() == 1);
+             }
+             if (ref_latent.empty()) {
+                 LOG_ERROR("failed to encode reference image %d", static_cast<int>(i));
+@@ -568,7 +568,9 @@ namespace sd::pipeline {
+         int64_t prepare_start_ms         = ggml_time_ms();
+         condition_params.zero_out_masked = false;
+         sd->generation_progress.report("conditioning", "positive_prompt");
+-        auto cond = sd->get_learned_condition(condition_params);
++        const bool primary_text = !sd_img_gen_params->init_image.data && sd_img_gen_params->ref_images_count == 0 &&
++                                  !sd_img_gen_params->mask_image.data && !sd_img_gen_params->control_image.data;
++        auto cond = sd->get_learned_condition(condition_params, primary_text);
+         if (cond.empty()) {
+             LOG_ERROR("failed to encode prompt");
+             return std::nullopt;

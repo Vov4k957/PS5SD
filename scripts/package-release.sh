@@ -22,6 +22,12 @@ for f in eboot.bin sce_sys/param.json sce_sys/icon0.png sce_sys/icon0.dds sce_sy
 done
 [ -d "$title/assets/fonts" ] || { echo "package-release: $title has no assets/fonts (a display build is needed)" >&2; exit 1; }
 
+# Fail before creating an archive if the executable or any packaged
+# weight has changed since the operator sealed this local title.
+if [[ -e "$title/ps5sd-inventory.json" || -L "$title/ps5sd-inventory.json" ]]; then
+    python3 "$root/scripts/pkg-inventory.py" "$title"
+fi
+
 version=$(sed -n 's/^#define PS5SD_VERSION "\(.*\)"$/\1/p' "$root/ps5/app/version.hpp")
 tag=v$version
 python3 - "$title" "$root/dist" "$id" "$repo" "$tag" "$version" "$root/ps5/app/sce_sys/param.json" << 'EOF'
@@ -40,7 +46,12 @@ with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name in sorted(files):
             full = os.path.join(base, name)
             z.write(full, os.path.join(tid, os.path.relpath(full, title)).replace(os.sep, "/"))
-sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
+# A local release with Klein BF16 and its encoder is larger than many hosts' RAM.
+digest = hashlib.sha256()
+with open(path, "rb") as archive:
+    for chunk in iter(lambda: archive.read(8 << 20), b""):
+        digest.update(chunk)
+sha = digest.hexdigest()
 description = ("Stable Diffusion, SDXL and FLUX image generation on the PS5 GPU, with a web UI, "
                "A1111 and OpenAI compatible APIs and a built-in model downloader.")
 assert len(description) <= 200, len(description)
