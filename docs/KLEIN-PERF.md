@@ -124,6 +124,19 @@ with no reference, LoRA, custom embedding or generation extension qualifies. The
 record carries its dimensions and checksum. A miss or invalid record runs the usual
 encoder. Disable the switch and remove the file while the title is closed to forget it.
 
+## Reference input before the worker starts
+
+Patch 0102 passes the parsed image request to the parameter reader. The reader
+borrows the original Base64 string while decoding the attachment. The job still
+owns the decoded pixels. The image decoder, VAE and sampling settings are unchanged.
+
+To isolate this change, compare two otherwise identical builds with and without
+0102. Use the same input bytes, preset, adapters and seed. Include one PNG, one
+JPEG and a text-only control. Measure the interval from sending the request to
+receiving its job ID separately from generation and compare the final pixels.
+This interval includes network transfer. Worker timings alone miss request parsing.
+Keep this comparison separate from the single-package option tests below.
+
 ## Read the timings
 
 Keep the exact bytes of each HTTP request body, including warm-ups. Do not
