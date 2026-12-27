@@ -15,9 +15,38 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef __MINGW32__
+#include <cstdarg>
+#include <fcntl.h>
+#endif
 
 using namespace ps5sd;
 namespace fs = std::filesystem;
+
+#ifdef __MINGW32__
+// Check the actual mode requested by the title. Windows ACLs do not have
+// POSIX group/other bits. These hooks are linked only into this unit test.
+static std::string watched_tmp;
+static int requested_mode = -1;
+extern "C" int __real_open(const char *, int, ...);
+extern "C" int __wrap_open(const char * path, int flags, ...) {
+    if (!(flags & O_CREAT)) return __real_open(path, flags);
+    va_list args;
+    va_start(args, flags);
+    const int mode = va_arg(args, int);
+    va_end(args);
+    if (watched_tmp == path) requested_mode = mode;
+    return __real_open(path, flags, mode);
+}
+
+extern "C" int __wrap_rename(const char * from, const char * to) {
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    if (!ec) return 0;
+    errno = ec.default_error_condition().value();
+    return -1;
+}
+#endif
 
 namespace {
 
@@ -752,6 +781,10 @@ void test_triggers(const fs::path & root) {
 void test_tokens(const fs::path & root) {
     const std::string hf = (root / "hf-token.txt").string(), civ = (root / "civitai-token.txt").string();
     std::string       out;
+#ifdef __MINGW32__
+    watched_tmp = hf + ".tmp";
+    requested_mode = -1;
+#endif
     eq(tokens_get(hf, civ, out), 200, "tokens get");
     eq(Json::parse(out), (Json{ { "huggingface", false }, { "civitai", false } }), "no tokens");
     eq(tokens_post(hf, civ, R"({"civitai": "  abc-DEF_1.2  "})", out), 200, "tokens post");
@@ -768,7 +801,12 @@ void test_tokens(const fs::path & root) {
     }
     eq(tokens_post(hf, civ, std::string(R"({"civitai": ")") + std::string(201, 'a') + "\"}", out), 400, "token over 200");
     eq(slurp(hf), "hf_xyz\n", "a refused body changes nothing");
+#ifdef __MINGW32__
+    check(requested_mode == 0600, "token creation requests mode 0600");
+    watched_tmp.clear();
+#else
     check((fs::status(hf).permissions() & (fs::perms::group_read | fs::perms::others_read)) == fs::perms::none, "token file mode 0600");
+#endif
     put(root / "empty-token.txt", "\n");
     eq(tokens_get((root / "empty-token.txt").string(), civ, out), 200, "empty file");
     eq(Json::parse(out)["huggingface"], false, "an empty token file is no token");

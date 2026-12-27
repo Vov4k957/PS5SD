@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -742,13 +743,20 @@ void test_fp8_and_names() {
 }  // namespace
 
 int main() {
-    char tmpl[] = "/tmp/ps5sd_plan_testXXXXXX";
-    const char * dir = mkdtemp(tmpl);
-    if (!dir) {
+    // Honor the test process's temporary directory on every host.
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path();
+    for (unsigned i = 0; i < 100; ++i) {
+        const auto candidate = base / ("ps5sd_plan_test-" + std::to_string(i));
+        if (fs::create_directory(candidate)) {
+            g_dir = candidate.generic_u8string();
+            break;
+        }
+    }
+    if (g_dir.empty()) {
         std::printf("FAIL: no temp dir\n");
         return 1;
     }
-    g_dir = dir;
 
     test_readers();
     test_families();

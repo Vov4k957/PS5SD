@@ -47,8 +47,35 @@ add_executable(test_mem_fit test_mem_fit.cpp ../mem_fit.cpp)
 target_include_directories(test_mem_fit PRIVATE .. "${SD_DIR}/thirdparty")
 add_test(NAME mem_fit COMMAND test_mem_fit)
 
-# An exception in a thread's body is caught there (thread_guard.hpp).
+add_executable(test_klein test_klein.cpp)
+target_include_directories(test_klein PRIVATE .. "${SD_DIR}/thirdparty")
+add_test(NAME klein COMMAND test_klein)
+
+# Standalone contract harness. It never starts the application or a server.
 find_package(Threads REQUIRED)
+add_executable(test_chat_contract test_chat_contract.cpp ../lora_info.cpp ../download_core.cpp)
+target_include_directories(test_chat_contract PRIVATE .. "${SD_DIR}/thirdparty")
+target_link_libraries(test_chat_contract PRIVATE Threads::Threads)
+add_test(NAME chat_contract COMMAND test_chat_contract)
+
+# Use POSIX file descriptors and anonymous mappings. Stub the console
+# calls and exercise both process-scoped reader configurations.
+if(UNIX OR MINGW)
+    add_executable(test_apr_reader test_apr_reader.cpp ../apr_test.cpp)
+    target_include_directories(test_apr_reader PRIVATE ..)
+    target_link_libraries(test_apr_reader PRIVATE Threads::Threads)
+    add_test(NAME apr_reader_baseline COMMAND test_apr_reader 0)
+    add_test(NAME apr_reader_reuse_id COMMAND test_apr_reader 1)
+endif()
+
+# Exercise package resolution in a directory separate from the model fixtures.
+add_executable(test_package_files test_package_files.cpp ../models.cpp ../net_family.cpp ../lora_info.cpp ../download_core.cpp)
+target_include_directories(test_package_files PRIVATE .. "${SD_DIR}/thirdparty")
+target_compile_definitions(test_package_files PRIVATE PS5SD_TEST_APP0="pkg-test")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/package-fixtures")
+add_test(NAME package_files COMMAND test_package_files WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/package-fixtures")
+
+# An exception in a thread's body is caught there (thread_guard.hpp).
 add_executable(test_thread_guard test_thread_guard.cpp)
 target_include_directories(test_thread_guard PRIVATE ..)
 target_link_libraries(test_thread_guard PRIVATE Threads::Threads)
@@ -85,7 +112,6 @@ add_test(NAME downloads COMMAND test_downloads)
 option(PS5SD_NET_SMOKE "build smoke_downloader" OFF)
 if(PS5SD_NET_SMOKE)
     set(MBEDTLS_ROOT "" CACHE PATH "mbedTLS 3.6 install prefix")
-    find_package(Threads REQUIRED)
     add_executable(smoke_downloader smoke_downloader.cpp ../downloader.cpp ../https_client.cpp
                    ../download_core.cpp ../models.cpp ../net_family.cpp ../lora_info.cpp ../ftp_writer.cpp)
     target_include_directories(smoke_downloader PRIVATE .. "${SD_DIR}/thirdparty" "${MBEDTLS_ROOT}/include")
@@ -120,7 +146,6 @@ add_test(NAME slideshow COMMAND test_slideshow)
 
 # sd-server's one error shape (patches/sdcpp/0076), when SD_DIR is patched (CI applies the series).
 if(EXISTS "${SD_DIR}/examples/server/api_error.cpp")
-    find_package(Threads REQUIRED)
     add_executable(test_api_error test_api_error.cpp "${SD_DIR}/examples/server/api_error.cpp")
     target_include_directories(test_api_error PRIVATE "${SD_DIR}/examples/server" "${SD_DIR}/thirdparty")
     target_link_libraries(test_api_error PRIVATE Threads::Threads)
@@ -137,7 +162,6 @@ endif()
 
 # The gallery's archive, streamed as a ZIP (patches/sdcpp/0086), when SD_DIR is patched.
 if(EXISTS "${SD_DIR}/examples/server/zip_stream.cpp")
-    find_package(Threads REQUIRED)
     add_executable(test_zip_stream test_zip_stream.cpp "${SD_DIR}/examples/server/zip_stream.cpp")
     target_include_directories(test_zip_stream PRIVATE "${SD_DIR}/examples/server" "${SD_DIR}/thirdparty")
     target_link_libraries(test_zip_stream PRIVATE Threads::Threads)
@@ -163,3 +187,52 @@ add_executable(test_model_move test_model_move.cpp ../ftp_writer.cpp)
 target_include_directories(test_model_move PRIVATE .. "${SD_DIR}/thirdparty")
 target_link_libraries(test_model_move PRIVATE Threads::Threads)
 add_test(NAME model_move COMMAND test_model_move)
+
+# Klein files routinely exceed 4 GiB. Keep offsets and stat sizes wide
+# even on 64-bit MinGW, whose default off_t is only 32 bits.
+if(UNIX OR MINGW)
+    get_property(host_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(host_target IN LISTS host_targets)
+        if(host_target MATCHES "^test_")
+            target_compile_definitions(${host_target} PRIVATE _FILE_OFFSET_BITS=64)
+        endif()
+    endforeach()
+endif()
+
+# Scope the MinGW test adapters to the offline units. The SDK, sd.cpp,
+# ggml, network smoke target and the console never see these headers.
+if(MINGW)
+    foreach(host_target test_models test_lora_info test_chat_contract test_package_files test_apr_reader test_storage test_model_move)
+        target_compile_options(${host_target} PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/mingw/files.hpp")
+    endforeach()
+    # The MinGW CRT does not implement POSIX modes or replace-on-rename.
+    # Limit these wrappers to the token/sidecar tests.
+    target_link_options(test_lora_info PRIVATE "-Wl,--wrap=open" "-Wl,--wrap=rename")
+    target_include_directories(test_apr_reader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/mingw")
+    foreach(host_target test_api_error test_zip_stream)
+        if(TARGET ${host_target})
+            target_compile_definitions(${host_target} PRIVATE _WIN32_WINNT=0x0A00)
+            target_link_libraries(${host_target} PRIVATE ws2_32)
+        endif()
+    endforeach()
+    if(TARGET test_zip_stream)
+        # Resolve tools here instead of probing with POSIX shell commands
+        # under cmd.exe. The in-process ZIP and HTTP tests are unconditional.
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            target_compile_definitions(test_zip_stream PRIVATE PS5SD_ZIP_PYTHON="${Python3_EXECUTABLE}")
+        endif()
+        find_program(PS5SD_UNZIP NAMES unzip)
+        if(PS5SD_UNZIP)
+            target_compile_definitions(test_zip_stream PRIVATE PS5SD_ZIP_UNZIP="${PS5SD_UNZIP}")
+        elseif(EXISTS "$ENV{SystemRoot}/System32/tar.exe")
+            file(TO_CMAKE_PATH "$ENV{SystemRoot}/System32/tar.exe" system_tar)
+            target_compile_definitions(test_zip_stream PRIVATE PS5SD_ZIP_BSDTAR="${system_tar}")
+        endif()
+    endif()
+    foreach(host_target test_console_stats test_storage test_model_move)
+        target_include_directories(${host_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/mingw")
+        target_compile_definitions(${host_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+        target_link_libraries(${host_target} PRIVATE ws2_32)
+    endforeach()
+endif()

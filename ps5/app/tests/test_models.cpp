@@ -67,8 +67,15 @@ int main() {
     check(!lib.find("broken", e, error) && error.find("not-there.gguf") != std::string::npos,
           "a preset with a missing file is refused");
     check(lib.find("sdxs.gguf", e, error) && e.kind == "file" && e.args[0] == "-m", "find a checkpoint by name");
-    check(lib.find((models / "sdxs.gguf").u8string(), e, error) && e.id == "sdxs.gguf",
+    // Old model.txt stores a console path beginning with '/'. On Windows
+    // resolve that path on the drive containing the test fixtures.
+    const auto previous_dir = fs::current_path();
+    fs::current_path(models);
+    const auto legacy_dir = "/" + models.relative_path().generic_u8string();
+    ps5sd::ModelLibrary legacy{ legacy_dir, presets.u8string() };
+    check(legacy.find(legacy_dir + "/sdxs.gguf", e, error) && e.id == "sdxs.gguf",
           "an absolute path in models_dir gets the file name as id (old model.txt)");
+    fs::current_path(previous_dir);
     check(!lib.find("../sdxs.gguf", e, error), "no path tricks");
     check(!lib.find("", e, error), "empty id");
     check(!lib.find("notes.txt", e, error), "not a checkpoint");

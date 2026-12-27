@@ -17,6 +17,9 @@
 #include <map>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#endif
 
 #include "httplib.h"
 
@@ -230,6 +233,30 @@ bool read_archive(const std::string& z, std::map<std::string, Found>& out, bool&
 // python3 and unzip, when this machine has them
 // (unzip does not take an archive without entries, which the route never makes)
 void external_tests(const std::string& zip_path, const std::string& label, bool with_unzip = true) {
+#ifdef _WIN32
+    // Keep temp paths with spaces intact and out of cmd.exe. testzip()
+    // reports a bad CRC by returning the entry name rather than throwing.
+    const std::wstring archive = L"\"" + fs::path(zip_path).wstring() + L"\"";
+#ifdef PS5SD_ZIP_PYTHON
+    const auto python = fs::u8path(PS5SD_ZIP_PYTHON);
+    const auto code = L"\"import sys,zipfile; sys.exit(zipfile.ZipFile(sys.argv[1]).testzip() is not None)\"";
+    check(_wspawnl(_P_WAIT, python.c_str(), L"python", L"-I", L"-B", L"-c", code,
+                   archive.c_str(), nullptr) == 0, label + ": Python zipfile CRC");
+    std::printf("checked with Python zipfile: %s\n", label.c_str());
+#else
+    std::printf("note: no Python 3, %s not checked with it\n", label.c_str());
+#endif
+    if (!with_unzip) return;
+#ifdef PS5SD_ZIP_UNZIP
+    const auto unzip = fs::u8path(PS5SD_ZIP_UNZIP);
+    check(_wspawnl(_P_WAIT, unzip.c_str(), L"unzip", L"-tq", archive.c_str(), nullptr) == 0, label + ": unzip -t");
+#elif defined(PS5SD_ZIP_BSDTAR)
+    const auto tar = fs::u8path(PS5SD_ZIP_BSDTAR);
+    check(_wspawnl(_P_WAIT, tar.c_str(), L"tar", L"-tf", archive.c_str(), nullptr) == 0, label + ": bsdtar -tf");
+#else
+    std::printf("note: no unzip or bsdtar for %s\n", label.c_str());
+#endif
+#else
     const std::string quiet = " >/dev/null 2>&1";
     if (std::system(("command -v python3" + quiet).c_str()) == 0) {
         check(std::system(("python3 -m zipfile -t '" + zip_path + "'" + quiet).c_str()) == 0, label + ": python3 -m zipfile -t");
@@ -244,6 +271,7 @@ void external_tests(const std::string& zip_path, const std::string& label, bool 
     } else {
         std::printf("note: no unzip, %s not checked with it\n", label.c_str());
     }
+#endif
 }
 
 }  // namespace

@@ -122,6 +122,47 @@ PS5SD_DISPLAY=0 scripts/build-app.sh
 docker run --rm -it --platform linux/amd64 -e PS5SD_DISPLAY=0 -v "$PWD":/work ps5sd-build scripts/build-app.sh
 ```
 
+## Local CPU tests on Windows
+
+Use a fresh PowerShell session with MinGW-w64, CMake and Ninja on PATH.
+Choose a scratch directory on an NTFS volume with space for compiler output.
+The catalog test creates large sparse files and refuses to extend them if the
+filesystem does not confirm sparse storage. File move tests also use this volume.
+Set `$sd` and `$ggml` to **patched** local source trees (the default layout
+below assumes the patches have already been applied).
+
+```powershell
+$work = 'E:\PS5SD-tests'
+$sd   = (Resolve-Path .\third_party\stable-diffusion.cpp).Path
+$ggml = Join-Path $sd 'ggml'
+$env:TEMP = Join-Path $work 'temp'
+$env:TMP = $env:TMPDIR = $env:TEMP
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+cmake -S ps5/app/tests -B "$work\cpu" -G Ninja "-DSD_DIR=$sd" "-DSD_GGML_SOURCE_DIR=$ggml" `
+    -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release `
+    "-DCMAKE_C_FLAGS_RELEASE=-O1 -g0 -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-O0 -g0 -DNDEBUG -Wa,-mbig-obj" `
+    -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF -DPS5SD_NET_SMOKE=OFF
+cmake --build "$work\cpu" --parallel 1
+ctest --test-dir "$work\cpu" --output-on-failure --no-tests=error
+python -B scripts/check-openapi.py --server "$sd\examples\server"
+python -B -m unittest discover -s scripts/tests
+node --test scripts/tests/test_webui_fit.cjs scripts/tests/test_webui_jobs.cjs
+```
+
+The `chat_contract` test exercises reserved Klein admission, request digests
+and concurrent access to the one-image gate. Its optional `--jsonl` mode
+reads one synthetic request per line on stdin (`token`, `header`, `path`,
+`body` as the original JSON string and optional `ref` for the reference preset).
+It returns admission and receipt fields only. Use dummy visit values. This
+test never starts the title, a server, a model or a console session.
+
+The Python checks need Pillow for pixel comparison. The JavaScript tests use
+Node's built-in test runner. For a local browser session run
+`python -B scripts/webui-dev.py --offline`. It serves mock jobs on loopback,
+blocks browser connections to other origins and returns 404 for unimplemented
+routes. Leave `soak-test.py`, `update-test.py` and the optional network
+downloader out of an offline run.
+
 ## Troubleshooting
 
 - `git am` fails in PS5_Mesa: `patches/mesa` no longer fits the pinned Mesa revision; delete

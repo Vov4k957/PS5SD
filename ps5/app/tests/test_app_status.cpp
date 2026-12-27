@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -120,7 +121,9 @@ void test_job() {
 }
 
 void test_config() {
-    const std::string model = "/tmp/ps5sd-test-model.txt", args = "/tmp/ps5sd-test-args.txt";
+    const auto temp = std::filesystem::temp_directory_path();
+    const auto model = (temp / "ps5sd-test-model.txt").string();
+    const auto args = (temp / "ps5sd-test-args.txt").string();
     {
         std::ofstream(model) << "# comment\n/data/PS5SD/models/one.gguf\n";
         std::ofstream(args) << "--listen-port\n8000\n";

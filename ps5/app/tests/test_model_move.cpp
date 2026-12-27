@@ -167,8 +167,8 @@ struct Env {
         to_models   = base / "to" / "models";
         to_loras    = base / "to" / "loras";
         fs::create_directories(base / "from");
-        roots.from          = { from_models.string(), from_loras.string() };
-        roots.to            = { to_models.string(), to_loras.string() };
+        roots.from          = { from_models.generic_string(), from_loras.generic_string() };
+        roots.to            = { to_models.generic_string(), to_loras.generic_string() };
         roots.what          = { "models", "loras" };
         roots.to_drive_path = "/mnt/ext1";
     }
@@ -285,6 +285,8 @@ void test_local_sink() {
     for (size_t i = 0; i < big.size(); i += 4099) {
         big[i] = static_cast<char>('a' + i % 26);
     }
+    // A CR/LF across the block boundary and DOS EOF must survive byte for byte.
+    big.replace((8u << 20) - 1, 5, "\r\n\x1a\0\n", 5);
     write(base / "big", big);
     uint64_t seen = 0;
     int      blocks = 0;
@@ -585,7 +587,7 @@ void test_vanishing_source() {
         ModelMover mover(e.hooks(), 0);
         check(e.run(mover), "runs");
         const MoveState s = mover.state();
-        check(s.state == "failed" && s.error == "b.gguf is gone from " + e.from_models.string() + ".",
+        check(s.state == "failed" && s.error == "b.gguf is gone from " + e.from_models.generic_string() + ".",
               "gone before the copy: " + s.error);
         check(e.commits == 0 && e.puts == 1 && read(e.from_models / "a.gguf") == bytes_of('a', 100) && e.leave == 1,
               "no commit, the other source intact");
@@ -602,7 +604,7 @@ void test_vanishing_source() {
         ModelMover mover(e.hooks(), 0);
         check(e.run(mover), "runs (2)");
         const MoveState s = mover.state();
-        check(s.state == "failed" && s.error == "sub/a.safetensors is gone from " + e.from_loras.string() + ".",
+        check(s.state == "failed" && s.error == "sub/a.safetensors is gone from " + e.from_loras.generic_string() + ".",
               "gone during the copy: " + s.error);
     }
 }
@@ -809,7 +811,7 @@ void test_delete_warning() {
     write(e.from_models / "b.gguf", bytes_of('b', 100));
     write(e.from_loras / "l.safetensors", bytes_of('l', 10));
     e.remove_hook = [&e](const std::string & path, std::string & error) -> std::optional<bool> {
-        if (path == (e.from_models / "a.gguf").string() || path == (e.from_models / "b.gguf").string()) {
+        if (path == (e.from_models / "a.gguf").generic_string() || path == (e.from_models / "b.gguf").generic_string()) {
             error = "Permission denied";
             return false;
         }
@@ -819,7 +821,7 @@ void test_delete_warning() {
     check(e.run(mover), "runs");
     const MoveState s = mover.state();
     check(s.state == "done" && s.error.empty() && e.commits == 1, "still done: " + move_state_json(s));
-    check(s.warning == "2 files could not be deleted from " + e.from_models.string() + ": Permission denied",
+    check(s.warning == "2 files could not be deleted from " + e.from_models.generic_string() + ": Permission denied",
           "the warning: " + s.warning);
     check(fs::exists(e.from_models / "a.gguf") && !fs::exists(e.from_loras / "l.safetensors"), "the others are deleted");
     check(fs::is_directory(e.from_models), "root stays");
@@ -844,9 +846,9 @@ void test_refused_starts() {
     check(!mover.start("console", "ext1", same, error), "one folder the same");
     same.to = { e.roots.from[0] + "/", e.roots.to[1] };
     check(!mover.start("console", "ext1", same, error), "the same with a slash");
-    same.to = { (e.from_models / "inside").string(), e.roots.to[1] };
+    same.to = { (e.from_models / "inside").generic_string(), e.roots.to[1] };
     check(!mover.start("console", "ext1", same, error), "the destination inside the source");
-    same.to = { e.roots.to[0], e.base.string() + "/from" };
+    same.to = { e.roots.to[0], e.base.generic_string() + "/from" };
     check(!mover.start("console", "ext1", same, error), "the source inside the destination");
     same.to = { e.roots.to[0] };
     check(!mover.start("console", "ext1", same, error), "different numbers of folders");
@@ -980,8 +982,8 @@ struct Drives {
         fs::create_directories(base / "mnt" / "usb1");
     }
     ~Drives() { fs::remove_all(base); }
-    std::string mnt() const { return (base / "mnt").string(); }
-    std::string console() const { return (base / "data").string(); }
+    std::string mnt() const { return (base / "mnt").generic_string(); }
+    std::string console() const { return (base / "data").generic_string(); }
     fs::path    root(const std::string & drive) const { return drive_root(drive, mnt(), console()); }
     std::string storage() const { return (base / "data" / "PS5SD" / "storage.txt").string(); }
 };
@@ -992,7 +994,7 @@ std::map<std::string, std::string> tree_of(const fs::path & dir) {
     std::error_code                    ec;
     for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         if (it->is_regular_file()) {
-            out[fs::relative(it->path(), dir).string()] = read(it->path());
+            out[fs::relative(it->path(), dir).generic_string()] = read(it->path());
         }
     }
     return out;
@@ -1036,7 +1038,7 @@ void test_loras_only() {
     check(files_under(d.root("console") / "loras") == 0 && fs::is_directory(d.root("console") / "loras") &&
               !fs::exists(d.root("console") / "loras" / "sub"),
           "the old copies are gone, the folder stays");
-    check(e.free_path == (fs::path(d.mnt()) / "usb1").string(), "the room asked of the drive: " + e.free_path);
+    check(e.free_path == (fs::path(d.mnt()) / "usb1").generic_string(), "the room asked of the drive: " + e.free_path);
 
     // the models follow later: from two drives to one, each kind from its own
     const StorageDrives apart = read_storage_drives(d.storage());
@@ -1172,8 +1174,8 @@ void test_plan_restore() {
     check(plan_restore("usb1", {}, both_console, p, error, d.mnt(), d.console()) &&
               p.what == std::vector<std::string>({ "loras", "presets" }) && p.from == "usb1" && p.roots.mode == "restore",
           "no what: the kinds with a copy: " + error);
-    check(p.roots.from == std::vector<std::string>({ (d.root("usb1") / "loras").string(), (d.root("usb1") / "presets").string() }) &&
-              p.roots.to == std::vector<std::string>({ (d.root("console") / "loras").string(), (d.root("console") / "presets").string() }) &&
+    check(p.roots.from == std::vector<std::string>({ (d.root("usb1") / "loras").generic_string(), (d.root("usb1") / "presets").generic_string() }) &&
+              p.roots.to == std::vector<std::string>({ (d.root("console") / "loras").generic_string(), (d.root("console") / "presets").generic_string() }) &&
               p.roots.to_ids == std::vector<std::string>({ "console", "console" }) &&
               p.roots.to_paths == std::vector<std::string>({ d.console(), d.console() }) && p.roots.to_drive_path == d.console(),
           "into the console's folders");
@@ -1183,7 +1185,7 @@ void test_plan_restore() {
     const StorageDrives models_ext1{ "ext1", "console" };
     check(plan_restore("usb1", { "models", "presets" }, models_ext1, p, error, d.mnt(), d.console()) &&
               p.what == std::vector<std::string>({ "models", "presets" }) &&
-              p.roots.to == std::vector<std::string>({ (d.root("ext1") / "models").string(), (d.root("console") / "presets").string() }) &&
+              p.roots.to == std::vector<std::string>({ (d.root("ext1") / "models").generic_string(), (d.root("console") / "presets").generic_string() }) &&
               p.roots.to_ids == std::vector<std::string>({ "ext1", "console" }),
           "each kind to its own drive: " + error);
 
@@ -1407,7 +1409,7 @@ void test_restore_space() {
     const MoveState s = mover.state();
     check(s.state == "failed" && s.error.rfind("Not enough space on ext1: the load needs ", 0) == 0,
           "ext1 is too small: " + s.error);
-    check(asked == std::vector<std::string>({ (fs::path(d.mnt()) / "ext1").string() }) || asked.size() == 1,
+    check(asked == std::vector<std::string>({ (fs::path(d.mnt()) / "ext1").generic_string() }) || asked.size() == 1,
           "ext1 asked first, and the check stops there");
     check(!fs::exists(d.root("ext1") / "models") && !fs::exists(d.root("console") / "presets" / "p.txt"), "nothing copied");
 }

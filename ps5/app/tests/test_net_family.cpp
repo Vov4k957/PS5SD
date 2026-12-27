@@ -7,6 +7,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "net_family.hpp"
+#include "klein_fixtures.hpp"
+#include "ps5sd_perf.hpp"
+#include <cstdlib>
 
 #include <cstdio>
 #include <cstring>
@@ -43,7 +46,38 @@ void lora(T & t, const std::string & base, int64_t in, int64_t out, const char *
     t.push_back({ base + up, { out, 16 } });
 }
 
+void test_klein_components() {
+    for (bool diffusers : { false, true }) {
+        auto net = klein_fixtures::diffusion(diffusers);
+        is(net, "FLUX.2 Klein 9B", "packaged diffusion model");
+        check(klein_part_of(net) == KleinPart::diffusion, "BF16 9B block layout");
+        net.back().dtype = "F16";
+        check(klein_part_of(net) == KleinPart::none, "different final block precision");
+        net.pop_back();
+        check(klein_part_of(net) == KleinPart::none, "missing final block");
+    }
+    auto net = klein_fixtures::diffusion();
+    net.at(1).shape.at(1) = 4096;
+    check(klein_part_of(net) == KleinPart::none, "wrong conditioning width");
+    auto text = klein_fixtures::text();
+    check(klein_part_of(text) == KleinPart::llm, "8B Q8_0 encoder");
+    text.front().dtype = "Q4_K";
+    check(klein_part_of(text) == KleinPart::none, "different embedding precision");
+    text.front().dtype = "Q8_0";
+    text.push_back({"blk.36.attn_q.weight", {4096, 4096}, "Q8_0"});
+    check(klein_part_of(text) == KleinPart::none, "wrong encoder depth");
+    text.pop_back();
+    text.pop_back();
+    check(klein_part_of(text) == KleinPart::none, "missing Qwen3 normalization");
+    auto vae = klein_fixtures::vae();
+    check(klein_part_of(vae) == KleinPart::vae, "FLUX.2 autoencoder");
+    vae.back().shape.at(1) = 16;
+    check(klein_part_of(vae) == KleinPart::none, "different latent width");
+}
+
 void test_flux() {
+    const T mixed = {{"x.weight", {128, 128}, "BF16"}, {"y.weight", {5, 5}, "F32"}, {"z.weight", {30000}, "F32"}};
+    check(net_precision_of(mixed) == "BF16", "matrix parameter count determines the stored precision");
     T flux1;  // kohya FLUX.1 LoRA, all 19/38 blocks
     for (int i = 0; i < 19; i++) {
         lora(flux1, "lora_unet_double_blocks_" + std::to_string(i) + "_img_attn_qkv", 3072, 9216);
@@ -256,9 +290,12 @@ void test_files() {
         str("tokenizer.list");
         u32(9);
         u32(8);
-        u64(2);
+        u64(5);
         str("a");
         str("bc");
+        str("");
+        str(std::string(256, 'x'));
+        str(std::string(257, 'y'));
         str("double_blocks.0.img_mlp.0.weight");
         u32(2);
         u64(3072);
@@ -273,6 +310,49 @@ void test_files() {
         u64(0);
     }
     check(net_family(gg.u8string()) == "FLUX.2 Klein 4B", "GGUF file");
+
+    // Exercise both discovery paths on the same freshly read header, bypassing
+    // the per-file family cache. Include a large value that should use seekg.
+    auto buffered = [](const char* setting) {
+#ifdef _WIN32
+        _putenv_s("PS5SD_GGUF_BUFFERED", setting);
+#else
+        if (*setting) setenv("PS5SD_GGUF_BUFFERED", setting, 1);
+        else unsetenv("PS5SD_GGUF_BUFFERED");
+#endif
+    };
+    const char* old = std::getenv("PS5SD_GGUF_BUFFERED");
+    const std::string restore = old ? old : "";
+    const auto old_level = perf::state().level;
+    perf::state().level = 1;
+    for (bool on : { false, true }) {
+        buffered(on ? "1" : "0");
+        perf::reset();
+        T parsed;
+        check(read_net_tensors(gg.u8string(), parsed) && parsed.size() == 2 &&
+              net_precision_of(parsed) == "Q8_0" && net_family_of(parsed) == "FLUX.2 Klein 4B",
+              "GGUF metadata skips preserve tensor order, dimensions and type");
+        const auto counters = perf::snapshot();
+        check(counters.values[perf::gguf_scans] == 1 && counters.values[perf::gguf_skipped_bytes] == 520 &&
+              counters.values[perf::gguf_buffered_skips] == (on ? 5 : 0) &&
+              counters.values[perf::gguf_seeks] == (on ? 1 : 6), "GGUF buffered and large skips");
+    }
+    // A length that wraps to zero would make a damaged array look empty.
+    const auto invalid = dir / "overflow.gguf";
+    {
+        std::ofstream f(invalid, std::ios::binary);
+        auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+        auto u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char *>(&v), 8); };
+        f << "GGUF";
+        u32(3); u64(0); u64(1); u64(1); f << "a";
+        u32(9); u32(4); u64(UINT64_C(1) << 62);
+    }
+    T invalid_tensors;
+    check(!read_net_tensors(invalid.u8string(), invalid_tensors), "reject overflowing GGUF array");
+    fs::remove(invalid);
+    buffered(restore.c_str());
+    perf::reset();
+    perf::state().level = old_level;
 
     const fs::path junk = dir / "junk.ckpt";
     std::ofstream(junk, std::ios::binary) << "PK\x03\x04 not a header";
@@ -456,6 +536,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     test_flux();
+    test_klein_components();
     test_unets();
     test_others();
     test_files();

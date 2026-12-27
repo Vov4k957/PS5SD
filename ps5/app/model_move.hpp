@@ -883,7 +883,7 @@ class ModelMover {
             }
             Item item;
             item.root = index;
-            item.src  = it->path().string();
+            item.src  = it->path().generic_string();  // relative names below use '/' for subdirectories
             if (no_part && item.src.size() > 5 && item.src.compare(item.src.size() - 5, 5, ".part") == 0) {
                 continue;
             }

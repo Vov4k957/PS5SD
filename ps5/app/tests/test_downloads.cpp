@@ -5,6 +5,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "download_core.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winioctl.h>
+#endif
+#include <cstdlib>
+
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -40,8 +50,29 @@ std::string read(const fs::path & p) {
 
 void write_size(const fs::path & p, uint64_t bytes) {
     fs::create_directories(p.parent_path());
+#ifdef _WIN32
+    // NTFS reserves the entire logical size on an ordinary resize. A
+    // catalog fixture may describe many GB. Never grow a regular file.
+    HANDLE handle = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD returned = 0;
+    BY_HANDLE_FILE_INFORMATION info{};
+    LARGE_INTEGER end{};
+    end.QuadPart = static_cast<LONGLONG>(bytes);
+    const bool ok = handle != INVALID_HANDLE_VALUE &&
+                    DeviceIoControl(handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr) &&
+                    GetFileInformationByHandle(handle, &info) &&
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
+                    SetFilePointerEx(handle, end, nullptr, FILE_BEGIN) && SetEndOfFile(handle);
+    if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    if (!ok) {
+        std::fprintf(stderr, "Cannot create a sparse catalog fixture on this volume.\n");
+        std::exit(1);
+    }
+#else
     { std::ofstream(p, std::ios::binary); }
     fs::resize_file(p, bytes);
+#endif
 }
 
 }  // namespace

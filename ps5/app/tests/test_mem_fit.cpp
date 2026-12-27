@@ -55,9 +55,30 @@ void test_body() {
           "a vid_gen body");
     check(!fit_query_from_body(R"({"prompt":"x"})", q, error) && !error.empty(), "no size");
     check(!fit_query_from_body("not json", q, error), "not JSON");
+    check(fit_query_from_body(R"({"width":1024,"height":768,"ref_images":["a","b"]})", q, error) &&
+              q.references == 2 && !q.init_image, "references in a generation request");
+    check(fit_query_from_body(R"({"width":1024,"height":768,"reference_count":1,"reference_pixels":640000})", q, error) &&
+              q.references == 1 && q.reference_pixels == 640000, "fit hint without an upload");
+    check(!fit_query_from_body(R"({"width":100,"height":100,"hires":{"enabled":true,"scale":1e100}})", q, error),
+          "hires overflow");
 }
 
 void test_verdicts() {
+    auto klein = query("FLUX.2 Klein 9B", 1024, 1024);
+    klein.stored_type = "BF16";
+    is(klein, "tight", "the Q4_0 measurement does not cover BF16");
+    klein.stored_type = "Q4_0";
+    is(klein, "fits", "the measured layout");
+    klein.references = 1;
+    is(klein, "tight", "a reference needs its own calibration");
+    klein.references = 0;
+    klein.control = true;
+    is(klein, "tight", "9B with a guide needs its own calibration");
+    klein.control = false;
+    klein.disk = true;
+    is(klein, "tight", "9B disk residency needs its own calibration");
+    check(model_weights({"--params-backend", "cpu,dit=disk"}).disk, "disk override");
+    check(!model_weights({"--params-backend=diffusion=Vulkan,all=disk"}).disk, "override before default");
     // right after a start
     is(query("SDXL", 1024, 1024), "fits", "SDXL 1024");
     is(query("SDXL", 2048, 2048), "fits", "SDXL 2048, measured");

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "slideshow.hpp"
 
-#include <sys/time.h>
+#include <chrono>
 #include <unistd.h>
 
 #include <cstdio>
@@ -32,8 +32,8 @@ void check(bool ok, const std::string & what) {
 void touch(const fs::path & p, long mtime) {
     fs::create_directories(p.parent_path());
     std::ofstream(p, std::ios::binary) << "x";
-    struct timeval t[2] = { { (time_t) mtime, 0 }, { (time_t) mtime, 0 } };
-    utimes(p.c_str(), t);
+    static const auto base = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    fs::last_write_time(p, base + std::chrono::seconds(mtime));
 }
 
 std::vector<Slide> make(int n) {  // newest first: p0, p1, ...
