@@ -1,0 +1,68 @@
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -248,10 +248,23 @@
+     return modes;
+ }
+
++// A reserved visit may use only the selected preset. The normal UI
++// continues to enumerate the complete model libraries.
++static bool reserved_image_visit() {
++#if defined(__PROSPERO__)
++    return ps5sd::chat::enabled();
++#else
++    return false;
++#endif
++}
++
+ /** Builds the /capabilities payload: model, defaults, limits and feature maps. */
+ static json make_capabilities_json(ServerRuntime& runtime) {
+-    refresh_lora_cache(runtime);
+-    refresh_upscaler_cache(runtime);
++    const bool include_libraries = !reserved_image_visit();
++    if (include_libraries) {
++        refresh_lora_cache(runtime);
++        refresh_upscaler_cache(runtime);
++    }
+
+     AsyncJobManager& manager  = *runtime.async_job_manager;
+     const SDGenerationParams defaults = request_defaults(runtime);
+@@ -278,7 +291,7 @@
+         }
+     }
+
+-    {
++    if (include_libraries) {
+         std::lock_guard<std::mutex> lock(*runtime.lora_mutex);
+         for (const auto& entry : *runtime.lora_cache) {
+             available_loras.push_back({
+@@ -335,7 +348,7 @@
+         {"image_upscale", false},
+     });
+     bool have_upscaler_models = false;
+-    {
++    if (include_libraries) {
+         std::lock_guard<std::mutex> lock(*runtime.upscaler_mutex);
+         for (const auto& entry : *runtime.upscaler_cache) {
+             available_upscalers.push_back({
+@@ -545,7 +558,19 @@
+                                   std::string& error_message) {
+     request.gen_params = request_defaults(runtime);
+
+-    refresh_lora_cache(runtime);
++    const bool reserved = reserved_image_visit();
++    if (reserved) {
++        // Match the exact dimensions advertised in make_img_gen_defaults_json.
++        const auto& d = request.gen_params;
++        if ((body.contains("width") && body.at("width") != (d.width > 0 ? d.width : 512)) ||
++            (body.contains("height") && body.at("height") != (d.height > 0 ? d.height : 512))) {
++            error_message = "expected the selected preset dimensions";
++            return false;
++        }
++    }
++    // Only the server can add this field during a reserved visit. Keep the
++    // normal path resolution and the final /app0 check for those adapters.
++    if (!reserved || body.contains("lora")) refresh_lora_cache(runtime);
+     if (!request.gen_params.from_json_str(body.dump(), [&](const std::string& path) {
+             return get_lora_full_path(runtime, path);
+         })) {

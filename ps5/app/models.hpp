@@ -172,7 +172,24 @@ PresetSettings preset_settings(const std::vector<std::pair<std::string, std::str
 // "loads"}, or null for ordinary files. standby: the server runs without a model.
 // load_error: set_load_error's, or null.
 std::string models_json(const ModelLibrary & library, const std::string & active, const std::string & loaded,
-                        bool switching, bool standby = false);
+                        bool switching, bool standby = false, const std::string & visit = {});
+
+// The same resolved arguments, defaults and prompt starters must still be
+// selected when the request arrives. The key stays local to the title.
+std::string preset_key(const ModelEntry & entry);
+// Relative package paths and weights from the selected preset only.
+bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out);
+// A cold start and a wake from standby may load only the selected packaged
+// Klein preset. A wake also supplies the id previously seen by the client.
+bool chat_load_preset(const ModelLibrary & library, const std::string & selected, ModelEntry & entry,
+                      const std::string & requested = {});
+bool loaded_chat_preset(const ModelLibrary & library, const std::string & id, const std::string & applied,
+                        ModelEntry & entry);
+
+// GET /ps5sd/v1/app/models/active during a chat visit. Omit unrelated files,
+// prompts and sidecars. Ambiguous or non-packaged selections yield no rows.
+std::string active_model_json(const ModelLibrary & library, const std::string & active, const std::string & loaded,
+                              bool switching, bool standby, const std::string & visit, const std::string & applied = {});
 
 // {"deleted": [...], "kept": [...]} with the library as models_json gives it.
 std::string removed_json(const ModelLibrary & library, const std::vector<std::string> & deleted,

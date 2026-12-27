@@ -901,13 +901,94 @@
       }
     },
     "/ps5sd/v1/app/models/active": {
+      "get": {
+        "tags": [
+          "models"
+        ],
+        "operationId": "getActiveChatModel",
+        "summary": "Check the selected chat preset",
+        "description": "Read only the selected preset and the load state during a reserved launch. The array is empty during a switch or when a unique packaged preset cannot be verified. No model is loaded by this read.",
+        "responses": {
+          "200": {
+            "description": "The load state and at most one packaged preset.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Library"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "active",
+                        "loaded",
+                        "switching",
+                        "standby",
+                        "load_error",
+                        "chat_visit",
+                        "models"
+                      ],
+                      "properties": {
+                        "models": {
+                          "type": "array",
+                          "maxItems": 1,
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "kind",
+                              "family",
+                              "installed",
+                              "packaged",
+                              "missing",
+                              "preset_loras"
+                            ],
+                            "properties": {
+                              "preset_loras": {
+                                "type": ["integer", "null"],
+                                "minimum": 0,
+                                "description": "Count of enabled packaged adapters. Null means a malformed or unavailable adapter. The title applies these adapters itself."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API credentials are missing or invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No reserved chat visit is active.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "models"
         ],
         "operationId": "switchModel",
         "summary": "Switch the model",
-        "description": "Writes `model.txt` and loads the entry into the running server. A `202` means the switch has started: poll `GET /ps5sd/v1/app/models` until `loaded` is the new id. A `200` means that entry is loaded already, or loads with the same arguments as the loaded one.",
+        "description": "On an ordinary launch, writes `model.txt` and loads the entry. A `200` means it is already loaded or uses the same arguments. During a reserved chat visit, only the currently selected packaged Klein preset can start from standby. This leaves `model.txt` unchanged. After `202`, verify the loaded id with `GET /ps5sd/v1/app/models/active` during a visit or `GET /ps5sd/v1/app/models` otherwise.",
         "requestBody": {
           "required": true,
           "content": {
@@ -941,7 +1022,7 @@
             }
           },
           "202": {
-            "description": "The switch has started.",
+            "description": "The switch has started. A reserved visit returns the compact load state with an empty models array while switching.",
             "content": {
               "application/json": {
                 "schema": {
@@ -992,7 +1073,7 @@
             }
           },
           "409": {
-            "description": "A switch is already running (`switching`), or the title is stopping (`stopping`).",
+            "description": "The title is switching or stopping. A reserved visit also rejects a different selection, unavailable packaged weights, held standby or a request outside standby.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1031,7 +1112,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-PS5SD-Visit",
+            "in": "header",
+            "description": "Required during a reserved chat launch. Send the original 32-character token with the usual API credentials. Omit this header on an ordinary launch. The chat_visit value in the model list is the digest used to verify this token.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ]
       }
     },
     "/ps5sd/v1/app/models/{id}": {
@@ -1807,6 +1900,16 @@
               }
             }
           },
+          "409": {
+            "description": "A reserved chat launch rejected the visit or the write target (code reserved).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "413": {
             "description": "The body is over 64 MB (code `payload_too_large`).",
             "content": {
@@ -1817,7 +1920,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-PS5SD-Visit",
+            "in": "header",
+            "description": "Required during a reserved chat launch. Send the original 32-character token with the usual API credentials. Omit this header on an ordinary launch. The chat_visit value in the model list is the digest used to verify this token.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ]
       }
     },
     "/ps5sd/v1/app/loras": {
@@ -5689,7 +5804,37 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "additionalProperties": true
+                  "additionalProperties": true,
+                  "properties": {
+                    "ps5sd_chat": {
+                      "type": "object",
+                      "description": "Present during a reserved chat launch. One tagged image can be requested.",
+                      "required": [
+                        "schema",
+                        "count",
+                        "job_prefix"
+                      ],
+                      "properties": {
+                        "schema": {
+                          "type": "integer",
+                          "const": 1
+                        },
+                        "count": {
+                          "type": "integer",
+                          "const": 1
+                        },
+                        "preset_loras": {
+                          "type": "boolean",
+                          "description": "The title accounts for the preset's packaged LoRAs during fit and applies them to the tagged image."
+                        },
+                        "job_prefix": {
+                          "type": "string",
+                          "const": "job_chat_"
+                        }
+                      },
+                      "additionalProperties": true
+                    }
+                  }
                 }
               }
             }
@@ -5766,6 +5911,16 @@
               }
             }
           },
+          "409": {
+            "description": "A reserved chat launch rejected the visit or the write target (code reserved). Code conflict means the preset is unavailable, the server is busy, or the operation has already been claimed. Check the original job id before any further action.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "413": {
             "description": "The body is over 64 MB (code `payload_too_large`).",
             "content": {
@@ -5811,7 +5966,7 @@
           {
             "name": "X-PS5SD-Visit",
             "in": "header",
-            "description": "Additional ownership check for writes during a reserved launch. Standard API authentication still applies.",
+            "description": "Required during a reserved chat launch. Send the original 32-character token with the usual API credentials. Omit this header on an ordinary launch. The chat_visit value in the model list is the digest used to verify this token.",
             "required": false,
             "schema": {
               "type": "string",
@@ -6095,6 +6250,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-PS5SD-Visit",
+            "in": "header",
+            "description": "Required during a reserved chat launch. Send the original 32-character token with the usual API credentials. Omit this header on an ordinary launch. The chat_visit value in the model list is the digest used to verify this token.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
           }
         ],
         "responses": {
@@ -6142,6 +6307,16 @@
           },
           "404": {
             "description": "There is no such route, file, job, download or preset (code `not_found`; `model_not_found` for a model).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A reserved chat launch rejected the visit or the write target (code reserved). During this launch the job id must be job_chat_ followed by the 32 lowercase hexadecimal digits of the operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9001,7 +9176,7 @@
         "required": [
           "error"
         ],
-        "description": "The shape of every answer of 400 and more. `message` is for people; `code` is for programs. The codes are: `invalid_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `model_not_found` (404), `no_lora` (404), `conflict` (409), `switching` (409), `stopping` (409, 503), `in_use` (409), `expired` (410), `payload_too_large` (413), `model_part` (422), `model_format` (422), `rate_limited` (429), `queue_full` (429), `too_many_streams` (429), `generation_failed` (500), `load_failed` (500), `out_of_memory` (500), `cancelled` (500), `server_error` (500), `bad_gateway` (502), `standby` (503), `timeout` (504), `storage_full` (507). A status without a code of its own gives `http_<status>`. New codes may come. An answer may have more fields next to `error`.",
+        "description": "The shape of every answer of 400 and more. `message` is for people; `code` is for programs. The codes are: `invalid_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `model_not_found` (404), `no_lora` (404), `conflict` (409), `reserved` (409), `switching` (409), `stopping` (409, 503), `in_use` (409), `expired` (410), `payload_too_large` (413), `model_part` (422), `model_format` (422), `rate_limited` (429), `queue_full` (429), `too_many_streams` (429), `generation_failed` (500), `load_failed` (500), `out_of_memory` (500), `cancelled` (500), `server_error` (500), `bad_gateway` (502), `standby` (503), `timeout` (504), `storage_full` (507). A status without a code of its own gives `http_<status>`. New codes may come. An answer may have more fields next to `error`.",
         "properties": {
           "error": {
             "type": "object",
@@ -9391,6 +9566,14 @@
               "not_found"
             ],
             "description": "The result of the file's last lookup, when there was one."
+          },
+          "installed": {
+            "type": "boolean",
+            "description": "True when the entry has no missing files. Loading and the memory check are separate steps."
+          },
+          "packaged": {
+            "type": "boolean",
+            "description": "True when the packaged model path occurs in the entry files. Check all_packaged and each weight in the fit response to confirm the encoder and VAE as well."
           }
         },
         "additionalProperties": true
@@ -10190,9 +10373,21 @@
             ]
           },
           "then": {
+            "additionalProperties": false,
             "properties": {
+              "ps5sd_chat": {},
+              "width": {
+                "minimum": 1,
+                "maximum": 4096
+              },
+              "height": {
+                "minimum": 1,
+                "maximum": 4096
+              },
               "prompt": {
                 "minLength": 1,
+                "maxLength": 32768,
+                "description": "At most 32768 bytes of UTF-8. Multi-byte characters count towards this byte limit.",
                 "pattern": "\\S",
                 "not": {
                   "pattern": "\\u0000"
@@ -10212,7 +10407,11 @@
                 "maxItems": 1,
                 "items": {
                   "type": "string",
-                  "minLength": 1
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "not": {
+                    "pattern": "\\u0000"
+                  }
                 }
               },
               "ps5sd_photo": false,

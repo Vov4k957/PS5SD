@@ -1,0 +1,52 @@
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -424,7 +424,8 @@
+     result["generation_features"] = generation_features;
+ #if defined(__PROSPERO__)
+     if (ps5sd::chat::enabled()) {
+         result["ps5sd_chat"] = {{"schema", 1}, {"count", 1}, {"job_prefix", "job_chat_"}};
++        result["ps5sd_chat"]["preset_loras"] = true;
+     }
+ #endif
+     result["runtime"]             = model_status(runtime);
+@@ -840,5 +841,6 @@
+             auto job = std::make_shared<AsyncGenerationJob>();
+ #if defined(__PROSPERO__)
++            std::map<std::string, float> chat_loras;
+             if (ps5sd::perf::enabled()) {
+                 const auto digest = ps5sd::sha256_hex(req.body);
+                 std::snprintf(job->performance.request, sizeof(job->performance.request), "%s", digest.c_str());
+@@ -853,12 +855,15 @@
+                     send_api_error(res, 400, "invalid_request", "Expected one Klein image or reference edit");
+                     return;
+                 }
+-                if (!job->chat_gate.take() || !ps5sd_chat_preset(job->chat_preset.c_str())) {
++                if (!job->chat_gate.take() || !ps5sd_chat_preset(job->chat_preset.c_str(), chat_loras)) {
+                     send_api_error(res, 409, "conflict", "Selected packaged Klein preset is not ready");
+                     return;
+                 }
+                 job->chat_sha256 = ps5sd::perf::enabled() ? job->performance.request : ps5sd::sha256_hex(req.body);
+                 body.erase("ps5sd_chat");
++                for (const auto& item : chat_loras) {
++                    body["lora"].push_back({{"path", item.first}, {"multiplier", item.second}});
++                }
+             }
+ #endif
+             ImgGenJobRequest request;
+@@ -867,8 +872,15 @@
+                 res.status = 400;
+                 res.set_content(json({{"error", error_message}}).dump(), "application/json");
+                 return;
+             }
++#if defined(__PROSPERO__)
++            if (!job->chat_id.empty() && !ps5sd::chat::resolved_loras(
++                    chat_loras, request.gen_params.lora_map, request.gen_params.high_noise_lora_map)) {
++                send_api_error(res, 400, "invalid_request", "Expected only the preset's packaged LoRAs");
++                return;
++            }
++#endif
+
+             AsyncJobManager& manager                = *runtime->async_job_manager;
+             job->kind                               = AsyncJobKind::ImgGen;
+             job->status                             = AsyncJobStatus::Queued;

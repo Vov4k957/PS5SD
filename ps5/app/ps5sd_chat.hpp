@@ -2,9 +2,10 @@
 #pragma once
 #include "ps5sd_perf.hpp"
 #include <atomic>
+#include <map>
 #include <string>
 
-extern "C" bool ps5sd_chat_preset(const char* id);
+bool ps5sd_chat_preset(const char* id, std::map<std::string, float>& loras);
 extern "C" bool ps5sd_chat_claim(const char* id);
 
 namespace ps5sd::chat {
@@ -41,7 +42,7 @@ inline bool admit(const Json& body, int repeat, const char* ref_preset,
     if (!enabled() || !body.is_object() || !body.contains("ps5sd_chat") || repeat != 1) return false;
     if (!body.contains("prompt") || !body.at("prompt").is_string()) return false;
     const auto& prompt = body.at("prompt").template get_ref<const std::string&>();
-    if (prompt.find_first_not_of(" \t\r\n\f\v") == std::string::npos ||
+    if (prompt.size() > 32768 || prompt.find_first_not_of(" \t\r\n\f\v") == std::string::npos ||
         prompt.find('\0') != std::string::npos) return false;
     const auto& tag = body.at("ps5sd_chat");
     if (!tag.is_object() || tag.size() != 2 || !tag.contains("operation") || !tag.contains("preset") ||
@@ -52,18 +53,43 @@ inline bool admit(const Json& body, int repeat, const char* ref_preset,
     for (const char* key : {"batch_count", "repeat"}) {
         if (body.contains(key) && (!body.at(key).is_number_integer() || body.at(key) != 1)) return false;
     }
+    // Validate before sd.cpp can narrow a large integer or replace an
+    // invalid value with a default. Source photos have separate limits.
+    for (const char* key : {"width", "height"}) {
+        if (!body.contains(key)) continue;
+        const auto& value = body.at(key);
+        if (!value.is_number_integer() || value < 1 || value > 4096) return false;
+    }
     if (body.contains("output_format") && body.at("output_format") != "png") return false;
-    for (const char* key : {"init_image", "mask_image", "control_image", "ip_adapter_image",
-                            "mask", "mask_id", "mask_path", "protect_id", "edit_id", "ps5sd_photo"}) {
-        if (body.contains(key)) return false;
+    // The title owns the preset, adapters and sampler. Additional fields
+    // must not override them or turn an unsupported mask into a full edit.
+    for (const auto& item : body.items()) {
+        const auto& key = item.key();
+        if (key != "ps5sd_chat" && key != "prompt" && key != "batch_count" && key != "repeat" &&
+            key != "width" && key != "height" && key != "output_format" && key != "ref_images") return false;
     }
     if (body.contains("ref_images")) {
         const auto& images = body.at("ref_images");
         if (!ref_preset || std::string(ref_preset) != "flux2" || !images.is_array() || images.size() != 1 ||
-            !images.at(0).is_string() || images.at(0).template get_ref<const std::string&>().empty()) return false;
+            !images.at(0).is_string()) return false;
+        const auto& ref = images.at(0).template get_ref<const std::string&>();
+        if (ref.find_first_not_of(" \t\r\n\f\v") == std::string::npos || ref.find('\0') != std::string::npos) return false;
     }
     operation = id;
     preset = selected;
+    return true;
+}
+
+// The standard loader has resolved the preset's paths. Refuse a writable
+// shadow, a dropped adapter, a changed strength or a second set of weights.
+inline bool resolved_loras(const std::map<std::string, float>& selected,
+                           const std::map<std::string, float>& actual,
+                           const std::map<std::string, float>& high_noise) {
+    if (!high_noise.empty() || selected.size() != actual.size()) return false;
+    for (const auto& item : selected) {
+        const auto it = actual.find("/app0/loras/" + item.first);
+        if (it == actual.end() || it->second != item.second) return false;
+    }
     return true;
 }
 

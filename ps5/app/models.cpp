@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -918,17 +921,164 @@ nlohmann::json load_error_json() {
     return { { "id", g_load_error_id }, { "message", g_load_error_message } };
 }
 
+nlohmann::json model_state(const std::string & active, const std::string & loaded, bool switching, bool standby,
+                           const std::string & visit) {
+    nlohmann::json state = { { "active", active }, { "loaded", loaded }, { "switching", switching },
+                             { "standby", standby }, { "load_error", load_error_json() } };
+    if (!visit.empty()) state["chat_visit"] = visit;
+    return state;
+}
+
+// Mirror list()'s duplicate-id check using names only. A case-sensitive
+// filesystem can contain both <id>.txt and <id>.TXT.
+bool unique_preset(const ModelLibrary & library, const std::string & id) {
+    if (is_checkpoint_name(id) && is_file(pkg::read(library.models_dir, id))) return false;
+    bool found = false;
+    std::error_code ec;
+    for (fs::directory_iterator it(fs::u8path(library.presets_dir), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().u8string();
+        if (name.size() != id.size() + 4 || name.compare(0, id.size(), id) != 0 ||
+            lower(name.substr(id.size())) != ".txt" || !is_file(it->path())) continue;
+        if (found) return false;
+        found = true;
+    }
+    return found && !ec;
+}
+
+bool chat_selection(const ModelLibrary & library, const std::string & id, ModelEntry & entry) {
+    std::string error;
+    return is_plain_name(id) && id.find('\0') == std::string::npos && library.find(id, entry, error) &&
+           entry.kind == "preset" && entry.id == id && unique_preset(library, id) && package_error(entry.args).empty();
+}
+
+// The Desktop 9B path needs three separate weights. Other quantizations
+// can have unfamiliar headers, so reject only positively mismatched roles.
+bool chat_components(const ModelEntry & entry, const std::string & family) {
+    if (family != "FLUX.2 Klein 9B") return family == "FLUX.2 Klein 4B";
+    const auto files = weight_files(entry.args);
+    const auto single = [&](const char * option, const char * role) {
+        bool found = false;
+        for (const auto & file : files) {
+            if (file.first == "model") return false;
+            if (file.first != option) continue;
+            if (found || !size_of(fs::u8path(file.second))) return false;
+            const auto part = net_part(file.second);
+            if (!part.empty() && part != role) return false;
+            found = true;
+        }
+        return found;
+    };
+    return single("diffusion-model", "diffusion model") && single("llm", "text encoder") && single("vae", "VAE");
+}
+
 }  // namespace
 
 std::string model_state_json(const std::string & active, const std::string & loaded, bool switching, bool standby) {
-    const nlohmann::json out = { { "active", active },       { "loaded", loaded },
-                                 { "switching", switching }, { "standby", standby },
-                                 { "load_error", load_error_json() } };
+    const auto out = model_state(active, loaded, switching, standby, {});
+    return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+std::string preset_key(const ModelEntry & entry) {
+    if (entry.kind != "preset") return {};
+    try {
+        return sha256_hex(nlohmann::json::array({entry.id, entry.args, entry.defaults,
+                                                entry.prompt_starter, entry.negative_starter}).dump());
+    } catch (const nlohmann::json::exception &) {
+        return {};  // invalid UTF-8 cannot identify a chat preset
+    }
+}
+
+// The web UI saves enabled adapters as percent-encoded path:multiplier
+// pairs. A missing adapter must never silently turn into a different image.
+bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out) {
+    out.clear();
+    const std::string * value = nullptr;
+    for (const auto & item : entry.defaults) {
+        if (item.first != "loras") continue;
+        if (value || !valid_default("loras", item.second)) return false;
+        value = &item.second;
+    }
+    if (!value) return true;
+    std::map<std::string, float> selected;
+    for (size_t start = 0;;) {
+        const auto end = value->find(',', start);
+        const auto item = value->substr(start, end - start);
+        const auto colon = item.rfind(':');
+        if (colon == std::string::npos || !colon || colon + 1 == item.size()) return false;
+        const auto scale = item.substr(colon + 1);
+        if (scale.find_first_not_of("0123456789.+-eE") != std::string::npos) return false;
+        char * tail = nullptr;
+        errno = 0;
+        const float amount = std::strtof(scale.c_str(), &tail);
+        if (errno == ERANGE || *tail || !std::isfinite(amount)) return false;
+        if (amount != 0) {
+            std::string name;
+            bool non_ascii = false;
+            for (size_t i = 0; i < colon; ++i) {
+                unsigned char c = item[i];
+                if (c == '%') {
+                    if (i + 2 >= colon) return false;
+                    const char * hex = item.data() + i + 1;
+                    const auto parsed = std::from_chars(hex, hex + 2, c, 16);
+                    if (parsed.ec != std::errc{} || parsed.ptr != hex + 2) return false;
+                    i += 2;
+                }
+                if (c < 32 || c == 127 || c == ':' || c == '\\') return false;
+                non_ascii |= c >= 0x80;
+                name += static_cast<char>(c);
+            }
+            // The preset text is ASCII. Only the decoded bytes are the
+            // actual UTF-8 path passed to the filesystem and the JSON parser.
+            if (non_ascii) {
+                try {
+                    (void)nlohmann::json(name).dump();
+                } catch (const nlohmann::json::type_error &) {
+                    return false;
+                }
+            }
+            if (!is_checkpoint_name(name) || name.front() == '/' ||
+                fs::u8path(name).lexically_normal().generic_u8string() != name ||
+                !size_of(pkg::packaged(name, true)) || !selected.emplace(name, amount).second) return false;
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    out = std::move(selected);
+    return true;
+}
+
+bool chat_load_preset(const ModelLibrary & library, const std::string & selected, ModelEntry & entry,
+                      const std::string & requested) {
+    if ((!requested.empty() && selected != requested) || !chat_selection(library, selected, entry)) return false;
+    const auto family = model_family(entry);
+    std::map<std::string, float> adapters;
+    return chat_components(entry, family) && preset_loras(entry, adapters);
+}
+
+bool loaded_chat_preset(const ModelLibrary & library, const std::string & id, const std::string & applied,
+                        ModelEntry & entry) {
+    return !applied.empty() && chat_selection(library, id, entry) && preset_key(entry) == applied;
+}
+
+std::string active_model_json(const ModelLibrary & library, const std::string & active, const std::string & loaded,
+                              bool switching, bool standby, const std::string & visit, const std::string & applied) {
+    auto out = model_state(active, loaded, switching, standby, visit);
+    auto & rows = out["models"] = nlohmann::json::array();
+    ModelEntry e;
+    if (!switching && (standby ? loaded.empty() && chat_selection(library, active, e)
+                               : loaded == active && loaded_chat_preset(library, active, applied, e))) {
+        std::map<std::string, float> loras;
+        const auto family = model_family(e);
+        const bool available = (!standby || chat_components(e, family)) && preset_loras(e, loras);
+        rows.push_back({ { "id", e.id }, { "kind", e.kind }, { "family", family },
+                         { "installed", true }, { "packaged", available }, { "missing", e.missing },
+                         { "preset_loras", available ? nlohmann::json(loras.size()) : nlohmann::json(nullptr) } });
+    }
     return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string models_json(const ModelLibrary & library, const std::string & active, const std::string & loaded,
-                        bool switching, bool standby) {
+                        bool switching, bool standby, const std::string & visit) {
     nlohmann::json list = nlohmann::json::array();
     for (const ModelEntry & e : library.list()) {
         nlohmann::json defaults = nlohmann::json::object();
@@ -941,6 +1091,7 @@ std::string models_json(const ModelLibrary & library, const std::string & active
             format = { { "file", f.file }, { "label", f.format.label }, { "note", f.format.note }, { "loads", f.format.loads } };
         }
         const std::string path = model_path(e, library.models_dir);
+        const auto packaged = pkg::packaged(path);
         nlohmann::json    item = { { "id", e.id },
                          { "name", e.name },
                          { "kind", e.kind },
@@ -957,7 +1108,7 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "negative", e.negative_starter },
                          { "defaults", defaults },
                          { "model_path", path },
-                         { "packaged", !pkg::packaged(path).empty() && std::find(e.files.begin(), e.files.end(), pkg::packaged(path).u8string()) != e.files.end() },
+                         { "packaged", !packaged.empty() && std::find(e.files.begin(), e.files.end(), packaged.u8string()) != e.files.end() },
                          { "installed", e.missing.empty() } };
         // its info file and preview (lora_info.hpp), only when there
         if (!path.empty()) {
@@ -975,10 +1126,10 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                 }
             }
         }
-        list.push_back(item);
+        list.push_back(std::move(item));
     }
-    nlohmann::json out = { { "active", active }, { "loaded", loaded }, { "switching", switching },
-                           { "standby", standby }, { "load_error", load_error_json() }, { "models", list } };
+    auto out = model_state(active, loaded, switching, standby, visit);
+    out["models"] = std::move(list);
     // A file name that is not UTF-8 must not throw on an HTTP thread.
     return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }

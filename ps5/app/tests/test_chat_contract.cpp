@@ -89,6 +89,36 @@ int main(int argc, char** argv) {
     const auto b = admit_sample(env);
     require(a.at("ps5sd_chat").at("request_sha256") != b.at("ps5sd_chat").at("request_sha256"),
             "compare original bytes, not a JSON reserialization");
+    for (const auto* key : {"lora", "loras", "steps", "seed", "negative_prompt", "future_field"}) {
+        auto wrong = body;
+        wrong[key] = json::array();
+        env["body"] = wrong.dump();
+        require(!admit_sample(env).at("admitted").get<bool>(), "preset override accepted");
+    }
+    auto exact = body;
+    exact["width"] = 4096;
+    exact["height"] = 64;
+    exact["prompt"] = std::string(32768, 'x');
+    env["body"] = exact.dump();
+    require(admit_sample(env).at("admitted"), "inclusive output and UTF-8 byte limit");
+    exact["prompt"] = "test";
+    for (const auto& value : json::array({false, 0, -1, 1.5, "384", 4097, 4294967680ULL})) {
+        for (const char* key : {"width", "height"}) {
+            auto invalid = exact;
+            invalid[key] = value;
+            env["body"] = invalid.dump();
+            require(!admit_sample(env).at("admitted").get<bool>(), "invalid dimension admitted");
+        }
+    }
+    env["body"] = body.dump();
+    const std::map<std::string, float> requested{{"style.safetensors", 1.0f}};
+    const std::map<std::string, float> resolved{{"/app0/loras/style.safetensors", 1.0f}};
+    require(chat::resolved_loras(requested, resolved, {}), "selected package adapter");
+    require(!chat::resolved_loras(requested, {}, {}) && !chat::resolved_loras({}, resolved, {}) &&
+            !chat::resolved_loras(requested, resolved, resolved), "adapter count");
+    require(!chat::resolved_loras(requested, {{"/data/PS5SD/loras/style.safetensors", 1.0f}}, {}) &&
+            !chat::resolved_loras(requested, {{"/app0/loras/style.safetensors", 0.5f}}, {}),
+            "adapter location or scale changed");
     env["header"] = op;
     require(!admit_sample(env).at("admitted").get<bool>(), "different visit");
     chat::visit = token;

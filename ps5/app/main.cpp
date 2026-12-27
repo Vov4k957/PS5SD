@@ -393,8 +393,10 @@ std::atomic<bool> g_standby{false};
 // last one that came up, to go back to when a switch fails.
 std::mutex  g_model_mutex;
 std::string g_loaded_id;
+std::string g_applied_preset_key;
 std::string g_good_id;
 std::vector<std::string> g_loaded_args;
+std::vector<std::string> g_loaded_model_args;  // entry arguments before server defaults and overrides
 std::vector<std::string> g_tuning;
 
 std::vector<std::string> loaded_args() {
@@ -402,8 +404,17 @@ std::vector<std::string> loaded_args() {
     return g_loaded_args;
 }
 
-std::string loaded_id() {
+std::string loaded_id(std::string * applied = nullptr) {
     std::lock_guard<std::mutex> lock(g_model_mutex);
+    if (applied) *applied = g_applied_preset_key;
+    return g_loaded_id;
+}
+
+// Only the arguments captured at a successful load identify the weights in
+// memory. The preset on disk may have been replaced under the same id.
+std::string loaded_with_args(const ModelEntry & entry) {
+    std::lock_guard<std::mutex> lock(g_model_mutex);
+    if (g_standby || g_switching || entry.args.empty() || entry.args != g_loaded_model_args) return {};
     return g_loaded_id;
 }
 
@@ -941,7 +952,7 @@ void generate_once() {
 // One start of sd-server: its command line, and the model it loads.
 struct ServerPlan {
     std::vector<std::string> args;
-    std::string              id;    // the library's id ("" for server-args.txt's own -m)
+    ModelEntry               entry;  // the exact arguments and request defaults resolved together
     std::string              name;  // for the screen
 };
 
@@ -956,15 +967,25 @@ struct ServerPlan {
 bool server_plan(ServerPlan & plan, std::string & error) {
     std::vector<std::string> extra  = read_lines(kServerArgs);
     const auto               active = read_lines(kModel);
-    std::vector<std::string> model_args;
+    auto & entry = plan.entry;
+    // A reserved start must not load a raw checkpoint or a model specified
+    // only in server-args.txt. Verify the preset's adapters before GPU load.
+    const bool reserved = chat::enabled();
+    if (reserved && (active.empty() || !chat_load_preset(library(), active.front(), entry))) {
+        error = "chat requires the selected packaged Klein preset and its LoRAs";
+        return false;
+    }
     if (!active.empty()) {
-        ModelEntry entry;
-        if (!library().find(active[0], entry, error)) {
+        if (!reserved && !library().find(active[0], entry, error)) {
             error = "model.txt: " + error;
             return false;
         }
         std::vector<std::string> kept;
         for (size_t i = 0; i < extra.size(); i++) {
+            if (reserved) {
+                const auto eq = extra[i].find('=');
+                if (eq != std::string::npos && is_model_path_option(extra[i].substr(0, eq))) continue;
+            }
             if (is_model_path_option(extra[i]) && i + 1 < extra.size()) {
                 std::printf("ps5sd: server-args.txt: %s %s left out, the model is %s\n", extra[i].c_str(),
                             extra[i + 1].c_str(), entry.id.c_str());
@@ -974,10 +995,9 @@ bool server_plan(ServerPlan & plan, std::string & error) {
             kept.push_back(extra[i]);
         }
         extra      = kept;
-        model_args = entry.args;
-        plan.id    = entry.id;
-        plan.name  = entry.name;
+        plan.name = entry.name;
     }
+    const auto & model_args = entry.args;
     std::vector<std::string> given = model_args;
     given.insert(given.end(), extra.begin(), extra.end());
     const auto names = [&](std::initializer_list<const char *> options) {
@@ -1080,6 +1100,7 @@ ServerPlan standby_plan() {
 
 // model.txt, written whole or not at all.
 bool write_active_model(const std::string & id) {
+    if (chat::enabled()) return false;
     const std::string tmp = std::string(kModel) + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -1094,16 +1115,19 @@ bool write_active_model(const std::string & id) {
 // The entry's settings ("# defaults:") as the server's request defaults, set
 // at run time, so a switch needs no restart; nullptr clears them (standby).
 void apply_preset_settings(const ModelEntry * entry) {
+    const auto key = entry && (chat::enabled() || perf::enabled()) ? preset_key(*entry) : std::string();
+    if (chat::enabled()) {
+        std::lock_guard<std::mutex> lock(g_model_mutex);
+        g_applied_preset_key = key;
+    }
     if (perf::enabled()) {
         auto& current = perf::state();
         std::lock_guard<std::mutex> lock(current.stamp_mutex);
         current.stamp.preset[0] = current.stamp.family[0] = current.stamp.previous[0] = 0;
-        if (entry && entry->kind == "preset") {
+        if (!key.empty()) {
             try {
-                const auto id = sha256_hex(nlohmann::json::array({entry->id, entry->args, entry->defaults,
-                    entry->prompt_starter, entry->negative_starter}).dump());
                 const auto family = model_family(*entry);
-                std::snprintf(current.stamp.preset, sizeof(current.stamp.preset), "%s", id.c_str());
+                std::snprintf(current.stamp.preset, sizeof(current.stamp.preset), "%s", key.c_str());
                 std::snprintf(current.stamp.family, sizeof(current.stamp.family), "%s", family.c_str());
             } catch (...) {
                 // Incomplete provenance must not prevent model loading.
@@ -1150,17 +1174,12 @@ bool load_plan(const ServerPlan & plan, bool standby) {
         std::lock_guard<std::mutex> lock(g_model_mutex);
         g_loaded_id.clear();
         g_loaded_args.clear();
+        g_loaded_model_args.clear();
     }
     publish_model_state();
-    // The settings of the entry being loaded (none in standby, or when
-    // server-args.txt names the model itself).
-    ModelEntry  entry;
-    std::string ignored;
-    if (!standby && !plan.id.empty() && library().find(plan.id, entry, ignored)) {
-        apply_preset_settings(&entry);
-    } else {
-        apply_preset_settings(nullptr);
-    }
+    // Do not reopen a preset between resolving its weights and applying
+    // defaults. An edit during load must never mix two revisions.
+    apply_preset_settings(!standby && !plan.entry.id.empty() ? &plan.entry : nullptr);
     std::vector<std::string> args = standby ? std::vector<std::string>{ "sd-server", "--standby" } : plan.args;
     std::vector<char *>      argv;
     for (auto & a : args) {
@@ -1194,10 +1213,20 @@ void run_server() {
     // The server's address, port and options: those of the model's arguments,
     // which sd-server reads and leaves to sd_server_load().
     static std::vector<std::string> server_args;
+    ServerPlan initial_chat;
+    std::string initial_error;
+    uint64_t initial_discovery = 0;
     {
         std::string error;
         ServerPlan  plan;
-        server_args = server_plan(plan, error) ? plan.args : standby_plan().args;
+        const auto start = perf::now();
+        const bool prepared = server_plan(plan, error);
+        server_args = prepared ? plan.args : standby_plan().args;
+        if (chat::enabled()) {
+            if (prepared) initial_chat = std::move(plan);
+            else initial_error = std::move(error);
+            initial_discovery = perf::now() - start;
+        }
         server_args.insert(server_args.begin() + 1, "--standby");
     }
     static std::function<void()> serve = [] {
@@ -1221,6 +1250,9 @@ void run_server() {
     }
     g_server_done    = false;
     g_server_started = true;
+    // The listener can answer before the first sd_server_load has finished.
+    // end_switch() clears the flag after the first load or confirmed standby.
+    if (chat::enabled()) g_switching = true;
     start_thread(serve);
 
     bool first_plan = true;
@@ -1232,9 +1264,14 @@ void run_server() {
         // The first pass may already have scanned the packaged preset and
         // the initial server arguments. Keep those cold-start counters.
         if (perf::enabled() && !first_plan) perf::reset();
+        const bool prepared = first_plan && chat::enabled();
+        if (prepared) {
+            plan  = std::move(initial_chat);
+            error = std::move(initial_error);
+        }
         first_plan = false;
         const auto discovery_start = ps5sd::perf::now();
-        const bool  standby = force_standby || moving || !server_plan(plan, error);
+        const bool  standby = force_standby || moving || (prepared ? plan.args.empty() : !server_plan(plan, error));
         if (standby) {
             // No model yet (a fresh install), or model.txt names one that is
             // gone or does not load: the web UI without one, to fetch or pick one.
@@ -1246,7 +1283,7 @@ void run_server() {
         force_standby = false;
         auto & stats = ps5sd::perf::state();
         const auto load_start = ps5sd::perf::now();
-        stats.discover = load_start - discovery_start;
+        stats.discover = load_start - discovery_start + (prepared ? initial_discovery : 0);
         stats.ready = 0;
         const bool        ok   = load_plan(plan, standby);
         const auto load_end = ps5sd::perf::now();
@@ -1268,9 +1305,10 @@ void run_server() {
         } else if (ok) {
             {
                 std::lock_guard<std::mutex> lock(g_model_mutex);
-                g_loaded_id = plan.id;
-                g_loaded_args = plan.args;
-                g_good_id   = plan.id;
+                g_loaded_id = plan.entry.id;
+                g_loaded_args = std::move(plan.args);
+                g_loaded_model_args = std::move(plan.entry.args);
+                g_good_id   = plan.entry.id;
             }
             ++g_model_loads;
             g_largest_ok = 0;
@@ -1278,18 +1316,17 @@ void run_server() {
             set_phase("Ready", "API and web UI on port " + port);
             notify_outcome(("PS5SD: ready, API and web UI on port " + port).c_str());
         } else {
-            if (!plan.id.empty()) {
+            if (!plan.entry.id.empty()) {
                 // Why, for the web UI (GET models' load_error) and the log: what
                 // sd.cpp said, or what the file is when it is only a part of a model.
-                ModelEntry  entry;
-                std::string ignored;
+                const auto & entry = plan.entry;
                 std::string why = sd_server_failure_reason("");
                 const std::string prefix = "Generation failed: ";
                 if (why.compare(0, prefix.size(), prefix) == 0) {
                     why.erase(0, prefix.size());
                 }
                 why = load_reason(why);
-                if (why.empty() && library().find(plan.id, entry, ignored)) {
+                if (why.empty()) {
                     why = part_reason(entry);
                     if (why.empty()) {
                         // a format that runs otherwise (FP8, turned into BF16 as it runs) may be why
@@ -1304,8 +1341,8 @@ void run_server() {
                     why = "sd.cpp stopped while loading it and did not say why; /data/PS5SD/app.log has its last lines. "
                           "A damaged or incomplete file, or a model PS5SD's stable-diffusion.cpp does not know, ends so.";
                 }
-                std::printf("ps5sd: %s did not load: %s\n", plan.id.c_str(), why.c_str());
-                set_load_error(plan.id, plan.name + " did not load: " + why);
+                std::printf("ps5sd: %s did not load: %s\n", plan.entry.id.c_str(), why.c_str());
+                set_load_error(plan.entry.id, plan.name + " did not load: " + why);
             }
             log_memory("after the failed load");
             std::string good;
@@ -1313,15 +1350,15 @@ void run_server() {
                 std::lock_guard<std::mutex> lock(g_model_mutex);
                 good = g_good_id;
             }
-            if (!good.empty() && good != plan.id && write_active_model(good)) {
+            if (!good.empty() && good != plan.entry.id && write_active_model(good)) {
                 // A switch to a model that does not load (not enough memory, a
                 // broken file): back to the one that worked, so the web UI stays.
-                std::printf("ps5sd: %s did not load, back to %s\n", plan.id.c_str(), good.c_str());
+                std::printf("ps5sd: %s did not load, back to %s\n", plan.entry.id.c_str(), good.c_str());
                 notify_outcome(("PS5SD: " + plan.name + " did not load, back to the last model").c_str());
                 continue;
             }
             // Nothing that worked to go back to: the web UI stays up anyway.
-            std::printf("ps5sd: %s did not load\n", plan.id.c_str());
+            std::printf("ps5sd: %s did not load\n", plan.entry.id.c_str());
             notify_outcome(("PS5SD: " + plan.name + " did not load, see /data/PS5SD/app.log").c_str());
             force_standby = true;
             continue;
@@ -1761,13 +1798,23 @@ class FolderWrite {
 // and A1111's options). The HTTP status; the body in out.
 int ask_switch(const std::string & id, std::string & out) {
     chat::Gate selection;
-    if (chat::enabled() && !selection.take()) {
+    const bool reserved = chat::enabled();
+    if (reserved && !selection.take()) {
         out = error_json("A chat image or a preset change is in progress", "conflict");
         return 409;
     }
     ModelEntry  entry;
     std::string error;
-    if (!library().find(id, entry, error)) {
+    if (reserved) {
+        // Waking a selected preset must never write the selection back: the
+        // user may have picked a different one since the client's GET.
+        const auto active = read_lines(kModel);
+        if (!g_standby || g_hold_standby || g_switch_pending || g_switching || !loaded_id().empty() ||
+            active.empty() || id.empty() || !chat_load_preset(library(), active.front(), entry, id)) {
+            out = error_json("The selected packaged Klein preset is not available in standby", "conflict");
+            return 409;
+        }
+    } else if (!library().find(id, entry, error)) {
         out = error_json(error, "model_not_found");
         return 404;
     }
@@ -1808,36 +1855,32 @@ int ask_switch(const std::string & id, std::string & out) {
             return 400;
         }
     }
-    if (entry.id == loaded_id()) {
+    const auto current = reserved ? std::string() : loaded_with_args(entry);
+    if (entry.id == current) {
         out = models_json(library(), entry.id, entry.id, false);
         return 200;
     }
     // A preset with the same model arguments as the loaded one: the server has
     // the model ready, so no restart. Its settings become the server's request
     // defaults at run time (apply_preset_settings).
-    {
-        ModelEntry  loaded;
-        std::string ignored;
-        const std::string current = loaded_id();
-        if (!current.empty() && !g_standby && library().find(current, loaded, ignored) && loaded.args == entry.args) {
-            if (!write_active_model(entry.id)) {
-                out = error_json("could not write /data/PS5SD/model.txt");
-                return 500;
-            }
-            apply_preset_settings(&entry);
-            {
-                std::lock_guard<std::mutex> lock(g_model_mutex);
-                g_loaded_id = entry.id;
-                g_good_id   = entry.id;
-            }
-            g_status.set_model(entry.name);
-            std::printf("ps5sd: %s uses the loaded model; no restart\n", entry.id.c_str());
-            publish_model_state();
-            out = models_json(library(), entry.id, entry.id, false);
-            return 200;
+    if (!current.empty()) {
+        if (!write_active_model(entry.id)) {
+            out = error_json("could not write /data/PS5SD/model.txt");
+            return 500;
         }
+        apply_preset_settings(&entry);
+        {
+            std::lock_guard<std::mutex> lock(g_model_mutex);
+            g_loaded_id = entry.id;
+            g_good_id   = entry.id;
+        }
+        g_status.set_model(entry.name);
+        std::printf("ps5sd: %s uses the loaded model; no restart\n", entry.id.c_str());
+        publish_model_state();
+        out = models_json(library(), entry.id, entry.id, false);
+        return 200;
     }
-    if (!write_active_model(entry.id)) {
+    if (!reserved && !write_active_model(entry.id)) {
         out = error_json("could not write /data/PS5SD/model.txt");
         return 500;
     }
@@ -1849,7 +1892,8 @@ int ask_switch(const std::string & id, std::string & out) {
     }
     g_switch_cv.notify_all();
     publish_model_state();
-    out              = models_json(library(), entry.id, loaded_id(), true);
+    out = reserved ? active_model_json(library(), entry.id, "", true, false, sha256_hex(chat::visit))
+                   : models_json(library(), entry.id, loaded_id(), true);
     return 202;
 }
 
@@ -1953,16 +1997,16 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
 
 }  // namespace
 
-extern "C" bool ps5sd_chat_preset(const char * id) {
+bool ps5sd_chat_preset(const char * id, std::map<std::string, float> & loras) {
+    std::string applied;
     if (!id || !*id || !ps5sd::chat::enabled() || g_quit_requested || g_switch_pending ||
-        g_switching || g_standby || g_hold_standby || loaded_id() != id) return false;
+        g_switching || g_standby || g_hold_standby || loaded_id(&applied) != id) return false;
     ModelEntry entry;
-    std::string error;
     const auto active = read_lines(kModel);
-    if (active.empty() || active.front() != id || !library().find(id, entry, error) ||
-        entry.kind != "preset" || !entry.missing.empty()) return false;
+    if (active.empty() || active.front() != id || !loaded_chat_preset(library(), id, applied, entry)) return false;
     const auto family = model_family(entry);
-    return (family == "FLUX.2 Klein 9B" || family == "FLUX.2 Klein 4B") && package_error(loaded_args()).empty();
+    return (family == "FLUX.2 Klein 9B" || family == "FLUX.2 Klein 4B") &&
+           package_error(loaded_args()).empty() && preset_loras(entry, loras);
 }
 
 extern "C" bool ps5sd_chat_claim(const char * id) {
@@ -2127,6 +2171,7 @@ bool set_api_key(bool on, std::string & error) {
 // The app's routes under /ps5sd/v1/app/ (patches/sdcpp/0054), on the
 // server's HTTP threads:
 //   GET  models         the library, the active model and the loaded one
+//   GET  models/active  chat-only view of the selected preset and load state
 //   POST models/active  {"id": "..."}: make it the active model and start the
 //                       server again with it (202, with the library as GET
 //                       gives it); the switch happens once this request has
@@ -2584,15 +2629,23 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         status = model_preview_get(models_dir(), p.substr(15), out, type);
         ctype  = status == 200 ? (type == "image/png" ? "image/png" : type == "image/webp" ? "image/webp" : "image/jpeg")
                                : "application/json";
-    } else if (m == "GET" && p == "models") {
-        const auto active = read_lines(kModel);
-        out    = models_json(library(), active.empty() ? "" : active[0], loaded_id(), g_switching, g_standby && !g_switching);
-        if (ps5sd::chat::enabled()) {
-            auto state = nlohmann::json::parse(out);
-            state["chat_visit"] = ps5sd::sha256_hex(ps5sd::chat::visit);
-            out = state.dump();
+    } else if (m == "GET" && (p == "models" || p == "models/active")) {
+        const bool selected = p == "models/active";
+        const auto visit = ps5sd::chat::enabled() ? ps5sd::sha256_hex(ps5sd::chat::visit) : std::string();
+        if (selected && visit.empty()) {
+            out    = error_json("no active chat visit");
+            status = 409;
+        } else {
+            const auto active = read_lines(kModel);
+            const auto id = active.empty() ? std::string() : active[0];
+            const bool switching = g_switching;
+            const bool standby = g_standby && !switching;
+            std::string applied;
+            const auto loaded = loaded_id(selected ? &applied : nullptr);
+            out = selected ? active_model_json(library(), id, loaded, switching, standby, visit, applied)
+                           : models_json(library(), id, loaded, switching, standby, visit);
+            status = 200;
         }
-        status = 200;
     } else if (m == "POST" && p == "models/active") {
         const std::string id = id_from_json(std::string(body, body_len));
         if (id.empty()) {
@@ -2800,7 +2853,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
                     if (id == loaded_id()) {
                         ModelEntry  entry;
                         std::string ignored;
-                        if (library().find(id, entry, ignored)) {
+                        if (library().find(id, entry, ignored) && loaded_with_args(entry) == id) {
                             apply_preset_settings(&entry);
                         }
                     }
@@ -2835,10 +2888,15 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
         // An img_gen or vid_gen body: will it fit in memory (mem_fit.hpp)? Nothing runs.
         FitQuery    q;
         std::string error;
+        std::map<std::string, float> selected;
         if (!fit_query_from_body(body != nullptr ? std::string(body, body_len) : std::string(), q, error)) {
             out    = error_json(error);
             status = 400;
+        } else if (chat::enabled() && (!q.loras.empty() || !ps5sd_chat_preset(loaded_id().c_str(), selected))) {
+            out    = error_json("Selected packaged Klein preset is not ready", "conflict");
+            status = 409;
         } else {
+            for (const auto & lora : selected) q.loras.push_back(lora.first);
             const auto args = loaded_args();
             const auto weights = model_weights(args);
             q.inspected = true;
@@ -3268,9 +3326,6 @@ int main(int, char **) {
     if (const int dropped = drop_temporary(kOutputs); dropped > 0) {
         std::printf("ps5sd: deleted %d image(s) that were not to be kept\n", dropped);
     }
-    for (const std::string & id : update_catalog_presets(kPresets)) {
-        std::printf("ps5sd: preset %s updated to the catalog's current settings\n", id.c_str());
-    }
     g_console.start(g_status);
     // One device-local heap over the whole pool (RADV splits an APU's 2/3 to
     // 1/3), and a HOME, which a title lacks and libraries look up.
@@ -3301,6 +3356,13 @@ int main(int, char **) {
         const auto token = read_lines(visit);
         if (token.size() == 1 && ps5sd::chat::valid_id(token.front()) && ::unlink(visit) == 0) {
             ps5sd::chat::visit = token.front();
+        }
+    }
+    // Catalog maintenance can replace preset files. A reserved visit must
+    // leave the user's choices intact until the next ordinary launch.
+    if (!ps5sd::chat::enabled()) {
+        for (const std::string & id : update_catalog_presets(kPresets)) {
+            std::printf("ps5sd: preset %s updated to the catalog's current settings\n", id.c_str());
         }
     }
     sd_set_log_callback(on_log, nullptr);
@@ -3362,7 +3424,7 @@ int main(int, char **) {
     // never joined or detached: the platform's pthread wraps (radv-link.sh)
     // own its stack, and the title never ends on its own.
     const char *          oneshot = std::getenv("PS5SD_ONESHOT");
-    const bool            once    = oneshot != nullptr && std::string(oneshot) == "1";
+    const bool            once    = !ps5sd::chat::enabled() && oneshot != nullptr && std::string(oneshot) == "1";
     std::function<void()> work    = once ? generate_once : run_server;
     g_worker_busy                 = !once;  // before the first quit check
     if (!once && !ps5sd::chat::enabled()) {

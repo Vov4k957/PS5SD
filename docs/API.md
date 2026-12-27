@@ -291,6 +291,7 @@ apart, and still silent) or `no ELF loader`. Without it those
 | `GET /ps5sd/v1/app/docs/<name>` | `MODELS.md`, `API.md`, `KLEIN-PERF.md`, `PKG-LIBRARY.md` or `openapi.json` as the title carries them (`text/markdown`, the last `application/json`), for the web UI's Help tab; any other name is a 404 |
 | `GET /ps5sd/v1/app/models` | the library; see below |
 | `GET /ps5sd/v1/app/models/files` | `{"files": [{"path", "bytes", "part", "family", "format"}]}`: every model file in `/data/PS5SD/models` and its subfolders (`path` relative to it), and the tokenizers (`.json` in `tokenizers/`, `part` `tokenizer`), by path. `part`, `family` and `format` as for a model (below). The web UI's Make a preset picks a text encoder and a VAE from these |
+| `GET /ps5sd/v1/app/models/active` | load state and selected packaged preset during a reserved chat visit |
 | `POST /ps5sd/v1/app/models/active` | `{"id": "<id>"}`: switch to that entry; the responses are below |
 | `DELETE /ps5sd/v1/app/models/<id>` | delete an entry; see below |
 | `POST /ps5sd/v1/app/fit` | the body of an `img_gen` or `vid_gen` request: will it fit in the GPU memory of the loaded model? The body needs `width` and `height` (`400` without them); `hires` (an object with `enabled` and `scale`), `control_image` or `"control": true` (a guide image, which has limits of its own), `video_frames` (the frame count) and `lora` (`[{"path"}]`, paths in `/data/PS5SD/loras` as `GET /ps5sd/v1/app/loras` lists them) are optional. The answer is `{"verdict", "message", "family", "width", "height", "frames"}`, with `width` and `height` of the largest pass (the hires target). `verdict` is `fits`, `tight` (larger than measured, or than every run since the model loaded: it may run out of memory, and a restart of PS5SD gives the most room) or `too_big` (measured not to fit, or LoRAs that leave too little memory); `message` says it for people. Nothing runs. Only the LoRA case refuses a run too (see "A run whose LoRAs leave too little memory" under sd-server's own API). See [CONSOLE.md](CONSOLE.md#memory-what-fits-and-why-runs-failed-2026-10-22) |
@@ -364,8 +365,8 @@ apart, and still silent) or `no ELF loader`. Without it those
 
 | Status | Meaning |
 |---|---|
-| `202` | the switch has started; poll `GET models` until `loaded` is the new id |
-| `200` | that entry is loaded already, or it loads with the same arguments as the loaded one (a saved preset of it): the switch is done, without a restart, and its settings become the server's defaults |
+| `202` | the switch has started. Wait until `switching` is false, `loaded` is the requested id and `load_error` is null. A preset can change its weights while keeping the same id |
+| `200` | the entry uses the same model arguments as the last successful load. A saved variant can apply its settings without reloading the weights |
 | `400` | the body is not `{"id": "..."}` |
 | `404` | there is no such entry |
 | `409` | a switch is already running, or the title is stopping |
@@ -528,7 +529,7 @@ A saved preset is a model with other settings: a preset file with `# base: <id>`
 | `POST /ps5sd/v1/app/presets` | `{"name": "Portrait fast", "base": "<model id>", "defaults": {"width": "832", "height": "1216", "steps": "10", "cfg": "6", "sampler": "dpm++2m", "scheduler": "ays", "clip_skip": "2", "loras": "detail.safetensors:0.8", "hires_scale": "1.5", "hires_steps": "0", "hires_denoise": "0.5", "hires_upscaler": "Latent"}}`: `201`, the library plus `"id"` of the new preset. It takes the model's arguments and its prompt starters from `base` (the loaded model when it is left out; the base's own base when that is a saved preset too). The id comes from the name. `400` for a name of more than one line or 100 characters, a key that is not one of these, or a value with a space or another character than letters, digits and `. _ + - : , / %`. A name with others goes in percent-encoded (`"loras": "my%20style.safetensors:0.8"`; [MODELS.md](MODELS.md#presets-models-of-several-files-and-options)) |
 | `POST /ps5sd/v1/app/presets` | since 1.8.4 `{"name": "Krea 2 Turbo", "text": "<the preset file>"}`: a new preset from its text, as the web UI's Make a preset writes it: `201`, the library plus `"id"`. The id comes from the name. `400` for a name as above, a text over 64 KB, or one that names no model |
 | `GET /ps5sd/v1/app/presets/<id>` | `{"id", "text"}`: the preset file as it is |
-| `POST /ps5sd/v1/app/presets/<id>` | `{"text": "..."}`: replaces the file (at most 64 KB, it must name a model); the answer is the library. Changed options count from the next load of that preset. Since 0.9.13 `{"defaults": {"steps": "8", ...}}` (the keys of `POST presets`) replaces only the preset's `# defaults:` line, and the rest of the file stays; `{}` removes the line. For the loaded preset the new settings are the API's defaults at once. `400` for a key or value a preset cannot keep, `404` for no such preset |
+| `POST /ps5sd/v1/app/presets/<id>` | `{"text": "..."}`: replaces the file (at most 64 KB, it must name a model); the answer is the library. Changed options count from the next load of that preset. Since 0.9.13 `{"defaults": {"steps": "8", ...}}` (the keys of `POST presets`) replaces only the preset's `# defaults:` line, and the rest of the file stays; `{}` removes the line. New settings apply immediately when the loaded preset still has the same model arguments. If its weight selection changed on disk, the settings take effect on the next load. `400` for a key or value a preset cannot keep, `404` for no such preset |
 | `DELETE /ps5sd/v1/app/presets/<id>` | deletes a saved preset's file, never a model file. `409` when it is in use, or when the preset is a model itself (no `base`; delete it with `DELETE models/<id>`) |
 
 ```sh
@@ -887,18 +888,65 @@ The startup file `/data/PS5SD/chat-start` must hold one random 32-character lowe
 hex token. The app consumes it before opening the server. `GET /ps5sd/v1/app/models`
 then includes chat_visit, the upper-case SHA-256 of the token. All writes in that
 launch require X-PS5SD-Visit with the token and the usual API credentials. Only
-preset selection, a fit check, one tagged image and individual chat job cancellation
-are available to this writer. The first claim consumes the visit. Background
-downloads stay paused until an ordinary start. A launch without this handoff retains
-normal web UI access.
+a wake from standby, a fit check, one tagged image and individual chat job
+cancellation are available to this writer. The first claim consumes the visit.
+A reserved start takes priority over `PS5SD_ONESHOT`. Downloads and catalog
+preset updates wait for an ordinary start. At startup PS5SD checks the selected
+Klein preset and its packaged adapters before loading weights. For Klein 9B it
+requires one diffusion model, one text encoder and one VAE. Empty files and
+recognized mismatches between components and their roles prevent loading.
+An unavailable selection leaves the server in standby. Model paths from
+`server-args.txt` cannot override the selection, including `--option=value`
+arguments. A launch without this handoff retains normal web UI access.
+
+Use `GET /ps5sd/v1/app/models/active` to check the selected preset before loading it
+and again after the fit check. It returns the same load state and `chat_visit` as
+the full library. Its `models` array contains at most one row with `id`, `kind`,
+`family`, `installed`, `packaged`, `preset_loras` and `missing`. The array is empty while switching
+or if the selection is missing, ambiguous or has weights outside the package.
+During startup, `switching` stays true until the first load or confirmed standby.
+For a loaded preset the server also compares the resolved arguments, defaults
+and prompt starters with the revision applied at load time. A mismatch leaves
+the array empty and prevents chat generation, even if the preset id is unchanged.
+A standby response may include the selected row even though `loaded` is empty.
+Outside a reserved visit the endpoint returns 409. On an older server a 404 or 405
+from the first read permits using the full library for that visit. Verify the visit
+hash and preset on both reads, and keep the separate memory and weight checks.
+
+During a reserved visit, `POST /ps5sd/v1/app/models/active` can only start
+the selected, fully packaged Klein preset from standby. This path never
+rewrites `model.txt`. A changed selection, missing adapter or held standby
+returns 409. A 202 returns the compact load state. Wait for `switching` to
+clear and verify the loaded preset before continuing. Outside a visit, the
+normal selection endpoint still persists the chosen id and lists the library.
+
+The selected preset may include the web UI's `loras=path:strength` entries.
+`preset_loras` is the number of enabled adapters. A null count and `packaged: false`
+mean the list is malformed or an enabled adapter is unavailable in the package.
+A nonzero count requires `ps5sd_chat.preset_loras: true` in capabilities and
+the same number of packaged `lora` rows in the memory check. Send no adapter
+list. PS5SD reads the preset for both fit and generation and checks the resolved
+paths and multipliers before admitting the job. A writable copy cannot replace
+a required packaged adapter. On a legacy full catalog with `defaults.loras`,
+stop before generation if the server cannot confirm this contract.
+
+A reserved capabilities read skips the LoRA and upscaler directories. Their
+file lists are not offered to the client during this visit. A generation with
+preset LoRAs still refreshes the normal resolver and checks every path. An
+ordinary launch retains the full catalogs.
 
 `GET /sdcpp/v1/capabilities` advertises ps5sd_chat with schema 1, count 1 and job_prefix
 job_chat_. The laptop supplies ps5sd_chat with operation (32 lowercase hex digits)
 and preset (the currently loaded preset id) on `POST /sdcpp/v1/img_gen`. The tag
 accepts exactly those two keys. Both `batch_count` and `repeat`, when supplied,
-must be the integer 1. Supply a nonblank text prompt without embedded NULs.
-A tagged job rejects `ps5sd_photo`, `edit_id`, `mask`, `mask_id`, `mask_path`,
-`protect_id`, `mask_image`, `ip_adapter_image`, `control_image` and `init_image`.
+must be the integer 1. Supply a nonblank text prompt of at most 32768 UTF-8 bytes
+without embedded NULs. If supplied, output dimensions must be integers from 1
+through 4096 and match the loaded preset as advertised in
+`defaults_by_mode.img_gen`. Follow the advertised generation limits. These
+dimensions do not restrict the size of the original reference photo.
+A tagged request accepts only `prompt`, `width`, `height`, `output_format`,
+`batch_count`, `repeat`, `ref_images` and `ps5sd_chat`. This excludes explicit
+adapter lists, masks, editor handles and overrides of the sampler or seed.
 Never turn an unsupported masked edit into an ordinary reference edit. Only one
 packaged Klein image is admitted, with at most one native flux2 reference. A job id
 is job_chat_ followed by the operation. Read that id after a lost response and check
