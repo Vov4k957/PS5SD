@@ -39,10 +39,12 @@
 
   // A preset of a model's family to copy the text encoder and VAE from: one of the model presets (not a
   // saved one, not a ControlNet one) with all its files, the catalog's first.
-  function presetOfFamily(fam, models) {
+  // A distilled MOSS preset has a different step count, CFG and memory footprint.
+  function presetOfFamily(fam, models, file) {
     if (!fam) return null;
     for (var i = 0; i < models.length; i++) {
       var v = models[i];
+      if (fam === 'MOSS-Image' && v.model_path !== file) continue;
       if (v.kind === 'preset' && !v.base && !v.control_net && !(v.missing && v.missing.length) && v.family === fam) return v;
     }
     return null;
@@ -69,7 +71,12 @@
     var r = MAKE_RECIPES[fam], notes = [];
     var fast = r && r.fast && /turbo|4.?step|distill|dmd|lightning|lcm/i.test(m.id);
     var out = ['# name: ' + stemOf(m.id)];
-    if (r) out.push('# defaults: ' + (fast ? r.fast : r.def));
+    var large = fam === 'MOSS-Image' && /^(BF16|F16)$/.test(m.stored_type);
+    if (r) {
+      var defaults = fast ? r.fast : r.def;
+      if (large) defaults = defaults.replace(/\b(width|height)=\d+/g, '$1=512');
+      out.push('# defaults: ' + defaults);
+    }
     out.push('--diffusion-model', m.id);
     if (!r) {
       out.push('--llm', 'text_encoders/<the text encoder>', '--vae', 'vae/<the VAE>');
@@ -88,6 +95,11 @@
       if (!pick) notes.push({ text: 'The ' + part + ' ' + baseName(o[2]) + ' is not on the console: ' + o[3] + ' under Get more brings it.', bad: true });
     }
     if (r.extra) out = out.concat(r.extra);
+    if (large) {
+      out.push('--params-backend', 'disk');
+      notes.push({ text: 'Start at 512×512 with weights on disk. Memory use for ' + m.stored_type +
+        ' has not been measured on the console. Check the step count and CFG on the model card.' });
+    }
     return { text: out.join('\n') + '\n', notes: notes };
   }
 
@@ -97,7 +109,7 @@
     var models = (st.mdl && st.mdl.models) || [], fam = m.family || familyOf(m, null);
     req('GET', APP + '/models/files', null, function (code, data) {
       var files = code === 200 && data && data.files ? data.files : [];
-      var from = presetOfFamily(fam, models);
+      var from = presetOfFamily(fam, models, m.id);
       if (from) {
         req('GET', APP + '/presets/' + encodeURIComponent(from.id), null, function (c2, d2) {
           if (c2 !== 200 || !d2 || typeof d2.text !== 'string') { openNew(m, draftFromRecipe(m, fam, files), files); return; }

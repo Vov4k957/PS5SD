@@ -9527,6 +9527,10 @@
             "type": "string",
             "description": "Set for a single file that is only a part of a model: `diffusion model`, `text encoder` or `VAE`. `\"\"` otherwise."
           },
+          "stored_type": {
+            "type": "string",
+            "description": "Predominant weight precision for a standalone diffusion model, read from its header. Empty when unknown."
+          },
           "format": {
             "description": "Set when a file of the entry is in a weight format that stable-diffusion.cpp runs otherwise than a GGUF, or not at all (ComfyUI's quantized safetensors, FP8); `null` for ordinary files. With `loads` false a switch to the entry is refused with `422` (code `model_format`).",
             "oneOf": [

@@ -399,6 +399,14 @@ void test_moss_preset() {
     std::string error;
     assert(lib.find("moss.safetensors", raw, error));
     assert(part_reason(raw).find("Qwen3.5") != std::string::npos);
+    const auto rows = json::parse(models_json(lib, "", "", false)).at("models");
+    bool found = false;
+    for (const auto& m : rows) {
+        if (m.at("id") != raw.id) continue;
+        assert(m.at("part") == "diffusion model" && m.at("stored_type") == "BF16");
+        found = true;
+    }
+    assert(found);
 }
 }  // namespace
 

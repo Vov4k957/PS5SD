@@ -330,6 +330,9 @@ apart, and still silent) or `no ELF loader`. Without it those
   (CLIP, T5, an LLM such as Qwen3) or `VAE`. Such a file runs only in a preset that names the other
   files ([MODELS.md](MODELS.md#presets-models-of-several-files-and-options)), and a switch to it is
   refused with `422`. `""` for a preset and for a file that runs alone.
+- A standalone diffusion model also reports `stored_type`, its predominant weight
+  precision from the header, or `""` if unknown. The preset editor uses it even
+  when a file name does not mention its precision.
 - `format` is set when a file of the entry is in a weight format that stable-diffusion.cpp runs otherwise than
   a GGUF, or not at all: `{"file", "label", "note", "loads"}`. `label` is `ComfyUI NVFP4`, `ComfyUI INT8`,
   `ComfyUI INT4 (W4A4)`, `ComfyUI W4A8`, `ComfyUI quantized` (a `.comfy_quant` tensor that cannot be read),

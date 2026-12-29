@@ -1156,6 +1156,8 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "model_path", path },
                          { "packaged", !packaged.empty() && std::find(e.files.begin(), e.files.end(), packaged.u8string()) != e.files.end() },
                          { "installed", e.missing.empty() } };
+        // Use the cached header for new drafts, even when the file has been renamed.
+        if (item["part"] == "diffusion model") item["stored_type"] = net_precision(e.files.front());
         // its info file and preview (lora_info.hpp), only when there
         if (!path.empty()) {
             const std::string file        = library.models_dir + "/" + path;

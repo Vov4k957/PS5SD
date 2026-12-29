@@ -309,6 +309,12 @@ PS5SD checks the encoder and decoder headers and requires a tokenizer at selecti
 and startup. The times and sizes above apply to the catalog Q4 models. A full BF16
 checkpoint has a different memory footprint and does not inherit their fit estimate.
 
+For MOSS-Image, **Make a preset** reuses settings only from a preset for the same
+diffusion file. A new BF16 or F16 draft starts at 512×512 with
+`--params-backend disk` so the modules can take turns in memory. This is a
+starting point for testing. Check the step count and CFG against the model
+card before saving. Existing presets keep their settings.
+
 ### Anima
 
 Anima (CircleStone Labs and Comfy Org, 2 billion parameters) draws anime and illustration, not photos. It
