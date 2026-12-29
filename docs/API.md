@@ -897,9 +897,18 @@ A BF16 preset reports `tight` and `family_limit_applicable: false` even at small
 sizes. This means there is no corresponding console measurement.
 
 With PS5SD_CHAT=1 and PS5SD_PKG_ONLY=1, a laptop can reserve one title launch.
-The startup file `/data/PS5SD/chat-start` must hold one random 32-character lowercase
-hex token. The app consumes it before opening the server. `GET /ps5sd/v1/app/models`
-then includes chat_visit, the upper-case SHA-256 of the token. All writes in that
+The controller publishes `/data/PS5SD/chat-start` exclusively and leaves it
+unchanged until startup is confirmed. Use a regular file containing one random
+32-character lowercase hex token. A single trailing LF or CRLF is accepted.
+With both switches enabled, a missing file allows ordinary startup. If the file
+is unreadable, malformed or cannot be consumed, PS5SD reports a startup error
+without starting a server, one-shot job, catalog update or downloads. The quit
+path remains available. Reconcile the pending visit with its owner before
+restarting. Never replace a pending marker or assume that a missing reply
+means the launch failed.
+
+After successful consumption, `GET /ps5sd/v1/app/models` includes
+`chat_visit`, the upper-case SHA-256 of the token. All writes in that
 launch require X-PS5SD-Visit with the token and the usual API credentials. Only
 a wake from standby, a fit check, one tagged image and individual chat job
 cancellation are available to this writer. The first claim consumes the visit.
@@ -913,7 +922,7 @@ incorrect component roles. The cached headers must identify the Klein
 A recurrent Qwen3.5 encoder is incompatible even at the same width.
 An unavailable selection leaves the server in standby. Model paths from
 `server-args.txt` cannot override the selection, including `--option=value`
-arguments. A launch without this handoff retains normal web UI access.
+arguments. An ordinary launch retains normal web UI access.
 
 Use `GET /ps5sd/v1/app/models/active` to check the selected preset before loading it
 and again after the fit check. It returns the same load state and `chat_visit` as

@@ -4,6 +4,7 @@
 #undef NDEBUG
 #endif
 #include "models.hpp"
+#include "chat_start.hpp"
 #include "klein_package.hpp"
 #include "klein_fixtures.hpp"
 #include "package_files.hpp"
@@ -41,6 +42,33 @@ void tensor_header(const fs::path& path, const klein_fixtures::List& tensors) {
         u64(text.size()); out << text;
     }
     assert(out.good());
+}
+
+void test_chat_start() {
+    using ps5sd::chat::take_start;
+    const char* path = "chat-start.fixture";
+    const std::string id(32, 'b');
+    std::string token;
+    int calls = 0;
+    auto remove_marker = [&](const char* name) { ++calls; return std::remove(name); };
+    assert(!fs::exists(path));
+    assert(take_start(path, token, remove_marker) && token.empty() && calls == 0);
+    for (const auto& data : std::vector<std::string>{
+             "", id.substr(1), std::string(32, 'A'), id + " ", id + "\r", id + "\n\n",
+             id + std::string(1, '\0'), "#\n" + id, id + "\n#note", id + "\n" + id, std::string(65536, 'a')}) {
+        std::ofstream(path, std::ios::binary) << data;
+        assert(!take_start(path, token, remove_marker));
+        assert(token.empty() && calls == 0 && fs::file_size(path) == data.size());
+    }
+    for (const auto* suffix : {"", "\n", "\r\n"}) {
+        std::ofstream(path, std::ios::binary) << id << suffix;
+        assert(!take_start(path, token, [](const char*) { return -1; }));
+        assert(token.empty() && fs::exists(path));
+        assert(take_start(path, token, remove_marker) && token == id && !fs::exists(path));
+        assert(!take_start(path, token, remove_marker) && token == id);
+        token.clear();
+    }
+    assert(calls == 3);
 }
 
 void test_packaged_klein() {
@@ -580,6 +608,7 @@ int main() {
     using namespace ps5sd;
     using nlohmann::json;
     assert(pkg::root() == "pkg-test/models");
+    test_chat_start();
     test_packaged_klein();
     test_moss_preset();
     test_package_status();

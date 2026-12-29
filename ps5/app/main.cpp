@@ -76,6 +76,7 @@ extern "C" bool ps5sd_weights_trim(bool idle_only);
 #include "klein_condition.hpp"
 #include "klein_package.hpp"
 #include "ps5sd_chat.hpp"
+#include "chat_start.hpp"
 #include "console_stats.hpp"
 #include "gen_args.hpp"
 #include "ggml-backend.h"
@@ -3378,16 +3379,12 @@ int main(int, char **) {
         std::printf("ps5sd: env %s%s\n", line.c_str(), known ? "" : " (ignored)");
     }
     ps5sd::perf::configure(process_start);
-    if (ps5sd::chat::configured()) {
-        constexpr auto visit = "/data/PS5SD/chat-start";
-        const auto token = read_lines(visit);
-        if (token.size() == 1 && ps5sd::chat::valid_id(token.front()) && ::unlink(visit) == 0) {
-            ps5sd::chat::visit = token.front();
-        }
-    }
-    // Catalog maintenance can replace preset files. A reserved visit must
-    // leave the user's choices intact until the next ordinary launch.
-    if (!ps5sd::chat::enabled()) {
+    const bool start_ok = !ps5sd::chat::configured() ||
+                          ps5sd::chat::take_start("/data/PS5SD/chat-start", ps5sd::chat::visit, ::unlink);
+    // Catalog maintenance can replace preset files. Only an ordinary launch
+    // may run it, including when chat support is enabled without a marker.
+    const bool ordinary = start_ok && !ps5sd::chat::enabled();
+    if (ordinary) {
         for (const std::string & id : update_catalog_presets(kPresets)) {
             std::printf("ps5sd: preset %s updated to the catalog's current settings\n", id.c_str());
         }
@@ -3451,10 +3448,10 @@ int main(int, char **) {
     // never joined or detached: the platform's pthread wraps (radv-link.sh)
     // own its stack, and the title never ends on its own.
     const char *          oneshot = std::getenv("PS5SD_ONESHOT");
-    const bool            once    = !ps5sd::chat::enabled() && oneshot != nullptr && std::string(oneshot) == "1";
+    const bool            once    = ordinary && oneshot != nullptr && std::string(oneshot) == "1";
     std::function<void()> work    = once ? generate_once : run_server;
-    g_worker_busy                 = !once;  // before the first quit check
-    if (!once && !ps5sd::chat::enabled()) {
+    g_worker_busy                 = start_ok && !once;  // before the first quit check
+    if (ordinary && !once) {
         const auto profile_error = ps5sd::klein::install_profile(library());
         if (!profile_error.empty()) std::printf("ps5sd: Klein preset: %s\n", profile_error.c_str());
         // The model downloader, on its own threads, apart from the server:
@@ -3478,7 +3475,12 @@ int main(int, char **) {
         }
         downloader_start(dl);
     }
-    start_thread(work);
+    if (start_ok) {
+        start_thread(work);
+    } else {
+        // Keep the display and quit path alive. Never print the visit key.
+        set_phase("Stopped by an error", "Cannot confirm /data/PS5SD/chat-start. Check the pending chat visit.");
+    }
     watch_quit_file();
     keep_passing_suspend_points();
 
