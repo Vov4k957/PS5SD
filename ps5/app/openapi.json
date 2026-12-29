@@ -1103,7 +1103,7 @@
             }
           },
           "422": {
-            "description": "The entry is a single file that is only a part of a model (`part`); the message says what is missing and what to do (code `model_part`). Or a file of it is in a weight format this build cannot run (`format`, code `model_format`).",
+            "description": "A standalone model part or a MOSS-Image preset with missing or incompatible components (code `model_part`), or a weight format this build cannot run (code `model_format`). The message describes the problem.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1836,6 +1836,7 @@
                       "type": "boolean"
                     },
                     "family_limit_applicable": {
+                      "description": "The measured family limits apply to this layout. A MOSS-Image BF16 preset has no matching console measurement and reports false.",
                       "type": "boolean"
                     },
                     "requested_type": {

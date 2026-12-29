@@ -66,7 +66,7 @@ PS5SD's):
 | `in_use` | 409 | the model or preset is loaded; switch to another one first |
 | `expired` | 410 | the job ended so long ago that its result is gone |
 | `payload_too_large` | 413 | the body is over 64 MB |
-| `model_part` | 422 | the file is only a part of a model (see `part` below) |
+| `model_part` | 422 | a standalone model part or a MOSS-Image preset with missing or incompatible components |
 | `model_format` | 422 | a file of the model is in a weight format this build cannot run (see `format` below) |
 | `unprocessable` | 422 | the request is well formed, but cannot be done (a 422 that is not `model_part` or `model_format`) |
 | `rate_limited` | 429 | too many wrong API keys; `Retry-After` says how long to wait |
@@ -370,7 +370,7 @@ apart, and still silent) or `no ELF loader`. Without it those
 | `400` | the body is not `{"id": "..."}` |
 | `404` | there is no such entry |
 | `409` | a switch is already running, or the title is stopping |
-| `422` | the entry is a single file that is only a part of a model (`part`); `error` says what is missing and what to do |
+| `422` | `model_part` for a standalone part or an invalid MOSS-Image component set, `model_format` for an unsupported weight format. The message explains the problem |
 | `500` | `model.txt` could not be written |
 
 `DELETE /ps5sd/v1/app/models/<id>` deletes an entry:
@@ -881,7 +881,12 @@ The fit route accepts reference_count, reference_pixels and init_image
 as hints. It reports per-component role, stored precision, source bytes and package
 membership in weights. It also returns all_packaged, disk_residency, requested_type,
 family_limit_applicable and sampled pool, free and largest memory values. On-disk
-size can differ from live GPU allocation. Unmeasured Klein layouts receive a warning.
+size can differ from live GPU allocation. Unmeasured Klein and MOSS-Image layouts
+receive a warning. For MOSS-Image the measured range applies only to the two
+catalog Q4 layouts with their matching components and a single text-to-image pass
+without disk residency, type overrides, references, ControlNet or LoRAs.
+A BF16 preset reports `tight` and `family_limit_applicable: false` even at small
+sizes. This means there is no corresponding console measurement.
 
 With PS5SD_CHAT=1 and PS5SD_PKG_ONLY=1, a laptop can reserve one title launch.
 The startup file `/data/PS5SD/chat-start` must hold one random 32-character lowercase
@@ -895,7 +900,8 @@ preset updates wait for an ordinary start. At startup PS5SD checks the selected
 Klein preset and its packaged adapters before loading weights. For Klein 9B it
 requires one diffusion model, one text encoder and one VAE. The title rejects
 empty files, unreadable GGUF or safetensors headers, unsupported formats and
-known mismatches in component roles or Klein 9B dimensions.
+known mismatches in component roles or Klein 9B dimensions. A recurrent
+Qwen3.5 encoder is incompatible even if it has the same embedding width.
 An unavailable selection leaves the server in standby. Model paths from
 `server-args.txt` cannot override the selection, including `--option=value`
 arguments. A launch without this handoff retains normal web UI access.

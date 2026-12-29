@@ -224,9 +224,8 @@ std::string model_file(const ModelEntry & e);
 // when it is not in that folder.
 std::string model_path(const ModelEntry & e, const std::string & models_dir);
 
-// For a single file that is only a part of a model (net_part: "diffusion
-// model", "text encoder" or "VAE"), why it cannot be loaded on its own and what
-// to do; "" for a preset and for a file that can run alone.
+// Explain why a standalone part or an incomplete MOSS-Image preset
+// cannot be used. Returns an empty string when no conflict was found.
 std::string part_reason(const ModelEntry & e);
 
 // The weight format of an entry's files that matters (net_format): the first

@@ -39,6 +39,8 @@ const Limit kLimits[] = {
     // 1.8.4: Q4_K and Q6_K at 1024x1024 right after a switch, Q6_K after Q4_K at 1024 (2026-11-22). The 896 of
     // 0.7 was Q6_K after Q4_K, before buffers of several blocks (patches/mesa/0010)
     { "FLUX.3 Klein", px(1024, 1024), px(1536, 1536), px(1024, 1024), "1024x1024" },
+    // MOSS-Image SFT and the four-step model, only in the layouts checked below.
+    { "MOSS-Image", px(1024, 1024), 0, px(1024, 1024), "1024x1024" },
     { "Z-Image", px(1536, 1536), 0, px(1024, 1024), "1536x1536" },
     // 1.10.0: Turbo Q8_0 with Qwen3 0.6B, 1536x1536 after two runs at 1024 (6.8 GiB left in one block); the
     // model's card names 1536 as its largest size
@@ -142,6 +144,20 @@ bool fit_query_from_body(const std::string & body, FitQuery & q, std::string & e
 }
 
 static bool unknown_variant(const FitQuery & q) {
+    if (q.family == "MOSS-Image") {
+        // Only the two Q4 catalog layouts were measured (CONSOLE.md, 2026-11-21).
+        // A 5B BF16 file alone is larger than either complete set of Q4 weights.
+        if (q.disk || q.control || q.init_image || q.references || !q.loras.empty() || !q.requested_type.empty() ||
+            q.pass_width != q.width || q.pass_height != q.height ||
+            q.frames != 1 || q.files.size() != 4 || (q.stored_type != "Q4_K" && q.stored_type != "Q4_0")) return true;
+        const auto has = [&](const char * role, const std::string & type, uint64_t bytes) {
+            return std::any_of(q.files.begin(), q.files.end(), [&](const FitFile & file) {
+                return file.role == role && file.precision == type && file.bytes == bytes;
+            });
+        };
+        return !has("diffusion-model", q.stored_type, 3327400800ull) || !has("llm", "Q4_K", 5680522464ull) ||
+               !has("tokenizer", "", 19989325ull) || (!has("vae", "F32", 336211292ull) && !has("vae", "F32", 336213556ull));
+    }
     if (q.family.find("FLUX.2 Klein") != 0) return false;
     if (q.references || q.init_image || !q.loras.empty() || q.disk) return true;
     // Keep the existing family limit for 4B guide images. The 9B

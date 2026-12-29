@@ -77,6 +77,48 @@ void test_verdicts() {
     klein.control = false;
     klein.disk = true;
     is(klein, "tight", "9B disk residency needs its own calibration");
+    auto moss = query("MOSS-Image", 832, 1216);  // smaller than 1024^2 by area
+    moss.inspected = true;
+    moss.stored_type = "BF16";
+    moss.files = {{"diffusion-model", "BF16", 10164655808ull}, {"llm", "Q4_K", 5680522464ull},
+                  {"tokenizer", "", 19989325ull}, {"vae", "F32", 336211292ull}};
+    is(moss, "tight", "the MOSS-Image Q4 measurements do not cover BF16");
+    moss.disk = true;
+    is(moss, "tight", "disk offload is not a measurement");
+    moss.disk = false;
+    moss.requested_type = "q4_0";
+    is(moss, "tight", "a requested conversion is not a measured GGUF");
+    moss.requested_type.clear();
+    for (const auto * type : {"Q4_K", "Q4_0"}) {
+        moss.stored_type = type;
+        moss.files[0] = {"diffusion-model", type, 3327400800ull};
+        is(moss, "fits", "the MOSS-Image catalog layout");
+    }
+    moss.files[3].bytes = 336213556ull;
+    is(moss, "fits", "the alternate catalog VAE header");
+    moss.files[1].bytes++;
+    is(moss, "tight", "the measured encoder has a known footprint");
+    moss.files[1].bytes--;
+    moss.references = 1;
+    is(moss, "tight", "MOSS-Image with a reference");
+    moss.references = 0;
+    moss.pass_width += 16;
+    is(moss, "tight", "an unmeasured second pass still fits within the Q4 area");
+    moss.pass_width = moss.width;
+    moss.pass_height += 16;
+    is(moss, "tight", "a taller second pass with MOSS-Image");
+    moss.pass_height = moss.height;
+    moss.pass_width = 1536;
+    is(moss, "tight", "MOSS-Image beyond the measured pass");
+    moss.pass_width = moss.width;
+    moss.files[1].precision = "Q8_0";
+    is(moss, "tight", "a different MOSS-Image encoder");
+    moss.files[1].precision = "Q4_K";
+    moss.loras = {"adapter"};
+    is(moss, "tight", "MOSS-Image with an extra adapter");
+    moss.loras.clear();
+    moss.files.erase(moss.files.begin() + 2);
+    is(moss, "tight", "the measured MOSS-Image layout includes its tokenizer");
     check(model_weights({"--params-backend", "cpu,dit=disk"}).disk, "disk override");
     check(!model_weights({"--params-backend=diffusion=Vulkan,all=disk"}).disk, "override before default");
     // right after a start

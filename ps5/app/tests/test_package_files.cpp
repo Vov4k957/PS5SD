@@ -190,7 +190,19 @@ void test_packaged_klein() {
     tensor_header(pkg::root() / "incompatible.gguf", other_llm);
     assert(net_part((pkg::root() / "incompatible.gguf").string()) == "text encoder");
     reject_components(net_line + "--llm\nincompatible.gguf\n" + vae_line);
+    // MOSS-Image uses Qwen3.5. Its 9B encoder is 4096 wide too but has
+    // recurrent layers absent from the Qwen3 encoder used by Klein.
+    for (const auto& pair : {std::pair{"hybrid.gguf", "blk.0.ssm_conv1d.weight"},
+                             std::pair{"hybrid.safetensors", "model.layers.0.linear_attn.conv1d.weight"}}) {
+        const klein_fixtures::List hybrid{{"token_embd.weight", {248320, 4096}, "Q8_0"},
+                                          {pair.second, {8192, 4}, "F32"}};
+        tensor_header(pkg::root() / pair.first, hybrid);
+        assert(net_part((pkg::root() / pair.first).string()) == "text encoder");
+        reject_components(net_line + "--llm\n" + pair.first + "\n" + vae_line);
+    }
 
+    tensor_header(pkg::root() / "other-vocabulary.gguf", {{"token_embd.weight", {248320, 4096}, "Q8_0"}});
+    reject_components(net_line + "--llm\nother-vocabulary.gguf\n" + vae_line);
     auto other_net = klein_fixtures::diffusion();
     other_net[1].shape[1] = 7680;
     tensor_header(pkg::root() / "condition-7680.safetensors", other_net);
@@ -339,6 +351,55 @@ void test_packaged_klein() {
     assert(std::getline(saved, line) && line == "# user adjustments");
     fs::current_path(previous);
 }
+
+void test_moss_preset() {
+    using namespace ps5sd;
+    const ModelLibrary lib{"data/models", "data/presets"};
+    const auto root = fs::path(lib.models_dir);
+    tensor_header(root / "moss.safetensors", {
+        {"model.diffusion_model.video_embedder.weight", {3072, 128}, "BF16"},
+        {"model.diffusion_model.shared_block_modulation.weight", {18432, 3072}, "BF16"}});
+    tensor_header(root / "moss-text.gguf", {
+        {"token_embd.weight", {248320, 4096}, "Q8_0"}, {"blk.0.ssm_conv1d.weight", {8192, 4}, "F32"}});
+    tensor_header(root / "moss-text.safetensors", {
+        {"model.language_model.embed_tokens.weight", {248320, 4096}, "BF16"},
+        {"model.language_model.layers.0.linear_attn.conv1d.weight", {8192, 1, 4}, "BF16"}});
+    tensor_header(root / "klein-text.gguf", klein_fixtures::text());
+    tensor_header(root / "flux2.safetensors", klein_fixtures::vae());
+    tensor_header(root / "other.safetensors", {{"decoder.conv_in.weight", {512, 16, 3, 3}, "F32"}});
+    fs::create_directories(root / "tokenizers");
+    // Only the file envelope is inspected here. sd.cpp loads the vocabulary.
+    std::ofstream(root / "tokenizers/text.json") << " { \"model\": " << std::string(248044, ' ') << "{} }\n";
+    std::ofstream(root / "tokenizers/short.json") << "{}";
+    std::ofstream(root / "tokenizers/binary.json") << "GGUF" << std::string(248044, 'x');
+    const std::string net = "--diffusion-model\nmoss.safetensors\n";
+    const std::string enc = "--llm\nmoss-text.gguf\n";
+    const std::string tok = "--tokenizer\ntokenizers/text.json\n";
+    const std::string vae = "--vae\nflux2.safetensors\n";
+    const auto issue = [&](const std::string & args) {
+        const auto e = lib.parse_preset("moss", args);
+        assert(e.missing.empty() && model_family(e) == "MOSS-Image");
+        return part_reason(e);
+    };
+    assert(issue(net + enc + tok + vae).empty());
+    assert(issue(net + "--llm\nmoss-text.safetensors\n" + tok + vae).empty());
+    assert(issue(net + enc + vae).find("--tokenizer") != std::string::npos);
+    assert(issue(net + tok + vae).find("--llm") != std::string::npos);
+    assert(issue(net + enc + tok).find("--vae") != std::string::npos);
+    assert(!issue(net + "--llm\nklein-text.gguf\n" + tok + vae).empty());
+    assert(!issue(net + enc + tok + "--vae\nother.safetensors\n").empty());
+    assert(!issue(net + enc + enc + tok + vae).empty());
+    assert(!issue(net + enc + tok + tok + vae).empty());
+    assert(!issue(net + enc + tok + vae + vae).empty());
+    assert(!issue(net + net + enc + tok + vae).empty());
+    assert(!issue(net + "-m\nmoss.safetensors\n" + enc + tok + vae).empty());
+    assert(!issue(net + enc + "--tokenizer\ntokenizers/short.json\n" + vae).empty());
+    assert(!issue(net + enc + "--tokenizer\ntokenizers/binary.json\n" + vae).empty());
+    ModelEntry raw;
+    std::string error;
+    assert(lib.find("moss.safetensors", raw, error));
+    assert(part_reason(raw).find("Qwen3.5") != std::string::npos);
+}
 }  // namespace
 
 int main() {
@@ -395,5 +456,6 @@ int main() {
     std::vector<std::string> del,keep;
     assert(!lib.remove("other.gguf",{},del,keep,err) && fs::exists("data/models/other.gguf"));
     test_packaged_klein();
+    test_moss_preset();
     std::cout << "package overlays OK\n";
 }

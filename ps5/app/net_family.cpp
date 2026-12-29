@@ -450,15 +450,18 @@ std::string net_family_of(const std::vector<NetTensor> & tensors) {
     return "";
 }
 
-struct KleinHeader {
+struct ComponentHeader {
     bool conflict = false;
     bool primary  = false;
     bool adapter  = false;
+    bool recurrent = false;
+    bool qwen35_table = false;
+    bool flux2_decoder = false;
 };
 
 // The header cache already knows the family. Do not classify all tensor
 // names a second time just to decide whether this is a standalone part.
-static std::string classify_part(const std::vector<NetTensor> & tensors, bool net, KleinHeader * header = nullptr) {
+static std::string classify_part(const std::vector<NetTensor> & tensors, bool net, ComponentHeader * header = nullptr) {
     bool text_encoder = false, vae = false;
     for (const NetTensor & t : tensors) {
         const auto key = key_of(t.name);
@@ -468,12 +471,18 @@ static std::string classify_part(const std::vector<NetTensor> & tensors, bool ne
         if (header && (key.role == Role::down || key.role == Role::up)) header->adapter = true;
         if (header && key.role == Role::weight) {
             const auto & dims = t.shape;
-            const bool table = k == "token.embd" || k == "model.embed.tokens";
+            const bool table = k == "token.embd" || k == "model.embed.tokens" || k == "model.language.model.embed.tokens";
             const bool image = k == "img.in" || k == "x.embedder";
             const bool text = k == "txt.in" || k == "context.embedder";
             const bool encoder = ends(k, "encoder.conv.out"), decoder = ends(k, "decoder.conv.in");
+            // Qwen3.5-9B also embeds 4096 values. Its recurrent blocks
+            // cannot be loaded by Klein's Qwen3 text encoder.
+            const bool recurrent = ends(k, ".ssm.conv1d") || ends(k, ".linear.attn.conv1d");
+            if (recurrent) header->recurrent = true;
+            if (table && dims.size() == 2 && dims[0] == 248320 && dims[1] == 4096) header->qwen35_table = true;
+            if (decoder && dims.size() == 4 && dims[1] == 32) header->flux2_decoder = true;
             if (table || image || text || encoder || decoder) header->primary = true;
-            if ((table && (dims.size() != 2 || dims[1] != 4096)) ||
+            if (recurrent || header->qwen35_table || (table && (dims.size() != 2 || dims[1] != 4096)) ||
                 (image && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 128)) ||
                 (text && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 12288)) ||
                 (encoder && (dims.size() != 4 || dims[0] != 64)) ||
@@ -484,6 +493,7 @@ static std::string classify_part(const std::vector<NetTensor> & tensors, bool ne
         // and the text encoders inside a checkpoint (cond_stage_model, conditioner)
         if (k.find("text.model.") != std::string::npos || k.find("resblocks.") != std::string::npos ||
             k.find("encoder.block.") != std::string::npos || starts(k, "blk.") || starts(k, "enc.blk.") ||
+            k == "model.language.model.embed.tokens" ||
             starts(k, "token.embd") || (k.find("layers.") != std::string::npos && k.find(".self.attn.") != std::string::npos) ||
             starts(k, "cond.stage.model.") || starts(k, "conditioner.embedders.")) {
             text_encoder = true;
@@ -660,7 +670,7 @@ struct Seen {
     NetFormat          format;
     std::string        precision;
     KleinPart          klein = KleinPart::none;
-    KleinHeader        header{};
+    ComponentHeader    header{};
 };
 
 // A file's family, part and format, read once per path, size and modification time.
@@ -726,6 +736,13 @@ bool klein_9b_component(const std::string & path, const std::string & role) {
     // component nor an adapter for another family can substitute for it.
     if (role == "lora") return !s.header.primary && starts("FLUX.2 Klein 9B", s.family);
     return !s.header.adapter && (s.part.empty() || s.part == role);
+}
+
+bool moss_component(const std::string & path, const std::string & role) {
+    Seen s;
+    if (!seen(path, s) || !s.size || !s.format.loads || s.header.adapter) return false;
+    if (role == "llm") return s.part == "text encoder" && s.header.qwen35_table && s.header.recurrent;
+    return role == "vae" && s.part == "VAE" && s.header.flux2_decoder;
 }
 
 KleinPart klein_part(const std::string & path) {

@@ -290,6 +290,25 @@ Both use Qwen3.5 9B as the text encoder, its tokenizer (`--tokenizer`, a `.json`
 9.4 GB, of which the two share 6 GB. Sizes are multiples of 16. MOSS-Image LoRAs (on Civitai as base model
 "MOSS Image") work with both.
 
+For a separate MOSS-Image diffusion file, make a preset with `--diffusion-model` and
+the file name. Add each of these options and its value on separate lines, relative to
+`/data/PS5SD/models`:
+
+```text
+--llm
+text_encoders/Qwen3.5-9B-Q4_K_M.gguf
+--tokenizer
+tokenizers/qwen3.5-tokenizer.json
+--vae
+vae/flux2-vae.safetensors
+```
+
+Use the [OpenMOSS tokenizer](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT/blob/main/tokenizer/tokenizer.json).
+Klein's Qwen3 8B encoder cannot replace Qwen3.5 9B. You can reuse Klein's FLUX.2 VAE.
+PS5SD checks the encoder and decoder headers and requires a tokenizer at selection
+and startup. The times and sizes above apply to the catalog Q4 models. A full BF16
+checkpoint has a different memory footprint and does not inherit their fit estimate.
+
 ### Anima
 
 Anima (CircleStone Labs and Comfy Org, 2 billion parameters) draws anime and illustration, not photos. It

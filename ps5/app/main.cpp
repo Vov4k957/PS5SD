@@ -981,9 +981,19 @@ bool server_plan(ServerPlan & plan, std::string & error, const std::string & wak
             error = "model.txt: " + error;
             return false;
         }
+        // A selected preset can be edited between a switch and startup.
+        // Recheck MOSS-Image before sd.cpp constructs its tokenizer or encoder.
+        const bool moss = !reserved && model_family(entry) == "MOSS-Image";
+        if (moss) {
+            const auto part = part_reason(entry);
+            if (!part.empty()) {
+                error = part;
+                return false;
+            }
+        }
         std::vector<std::string> kept;
         for (size_t i = 0; i < extra.size(); i++) {
-            if (reserved) {
+            if (reserved || moss) {
                 const auto eq = extra[i].find('=');
                 if (eq != std::string::npos && is_model_path_option(extra[i].substr(0, eq))) continue;
             }

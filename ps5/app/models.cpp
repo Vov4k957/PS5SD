@@ -849,7 +849,43 @@ std::string model_path(const ModelEntry & e, const std::string & models_dir) {
     return rel.generic_u8string();
 }
 
+// A 248044-entry vocabulary needs at least one byte per token. Reject
+// placeholders and binary weights here. sd.cpp parses the complete JSON.
+static bool moss_tokenizer_file(const std::string & path) {
+    if (path.empty() || size_of(fs::u8path(path)) < 248044) return false;
+    std::ifstream in(fs::u8path(path), std::ios::binary);
+    if (in.peek() == 0xef) {
+        char bom[3];
+        if (!in.read(bom, 3) || std::memcmp(bom, "\xef\xbb\xbf", 3)) return false;
+    }
+    return (in >> std::ws).peek() == '{';
+}
+
 std::string part_reason(const ModelEntry & e) {
+    if (e.kind == "preset" && model_family(e) == "MOSS-Image") {
+        // A wrong encoder can also be 4096 wide. Check its architecture
+        // before unloading the current model. A tokenizer is not a tensor.
+        const auto files = weight_files(e.args);
+        const auto primary = std::count_if(files.begin(), files.end(), [](const auto & file) {
+            return file.first == "diffusion-model" || file.first == "model";
+        });
+        if (primary != 1) return "MOSS-Image needs exactly one diffusion model (--diffusion-model).";
+        const auto single = [&](const char * role) -> std::string {
+            std::string path;
+            for (const auto & file : files) {
+                if (file.first != role) continue;
+                if (!path.empty() || file.second.empty()) return {};
+                path = file.second;
+            }
+            return path;
+        };
+        if (!moss_component(single("llm"), "llm"))
+            return "MOSS-Image needs one Qwen3.5 9B text encoder (--llm). The Qwen3 encoder for Klein cannot replace it.";
+        if (!moss_tokenizer_file(single("tokenizer")))
+            return "MOSS-Image needs the official Qwen3.5 tokenizer.json (--tokenizer).";
+        if (!moss_component(single("vae"), "vae"))
+            return "MOSS-Image needs one FLUX.2 VAE with 32 latent channels (--vae).";
+    }
     if (e.kind != "file" || e.files.empty()) {
         return "";
     }
@@ -859,7 +895,9 @@ std::string part_reason(const ModelEntry & e) {
     }
     const std::string family = net_family(e.files[0]);
     const std::string what   = part == "diffusion model" && !family.empty() ? "the " + family + " diffusion model" : "the " + part;
-    const std::string others = part == "diffusion model" ? "a text encoder and a VAE"
+    const std::string others = part == "diffusion model" && family == "MOSS-Image"
+                                   ? "Qwen3.5 9B, its tokenizer (--tokenizer) and a FLUX.2 VAE"
+                               : part == "diffusion model" ? "a text encoder and a VAE"
                                : part == "text encoder"  ? "a diffusion model and a VAE"
                                                          : "a diffusion model and a text encoder";
     return fs::u8path(e.files[0]).filename().u8string() + " is only a part of a model (" + what + "): it runs together with " +

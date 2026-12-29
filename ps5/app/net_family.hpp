@@ -67,6 +67,8 @@ KleinPart klein_part(const std::string & path);
 // Reserved chat visits reject incompatible interfaces even for user presets.
 // Unlike the packaged reference profile this accepts other quantizations.
 bool klein_9b_component(const std::string & path, const std::string & role);
+// The split MOSS-Image presets use Qwen3.5 9B and the FLUX.2 VAE.
+bool moss_component(const std::string & path, const std::string & role);
 
 // What part of a model a file is, when it cannot run on its own: "diffusion
 // model" (a network without its text encoder, as FLUX, Z-Image and Wan come),
