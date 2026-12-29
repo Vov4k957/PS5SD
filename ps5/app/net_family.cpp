@@ -483,7 +483,8 @@ static std::string classify_part(const std::vector<NetTensor> & tensors, bool ne
             if (table && dims.size() == 2 && dims[0] == 248320 && dims[1] == 4096) header->qwen35_table = true;
             if (decoder && dims.size() == 4 && dims[1] == 32) header->flux2_decoder = true;
             if (table || image || text || encoder || decoder) header->primary = true;
-            if (recurrent || header->qwen35_table || (table && (dims.size() != 2 || dims[1] != 4096)) ||
+            // The Klein tokenizer uses token 151643 for padding.
+            if (recurrent || header->qwen35_table || (table && (dims.size() != 2 || dims[0] <= 151643 || dims[1] != 4096)) ||
                 (image && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 128)) ||
                 (text && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 12288)) ||
                 (encoder && (dims.size() != 4 || dims[0] != 64)) ||
@@ -602,7 +603,8 @@ std::string net_precision_of(const std::vector<NetTensor> & tensors) {
 // Matrix precision alone is ambiguous (e.g. a Q8_0 Qwen3-4B). Recognize
 // the three separate components of the packaged 9B profile by their tensors.
 // Shapes here have already been converted from GGML order to torch order.
-KleinPart klein_part_of(const std::vector<NetTensor> & tensors) {
+// A custom chat preset may change precision while retaining the same blocks.
+static KleinPart klein_layout(const std::vector<NetTensor> & tensors, bool reference) {
     std::bitset<8>  dual;
     std::bitset<24> single;
     std::bitset<36> query, key, norm;
@@ -614,18 +616,20 @@ KleinPart klein_part_of(const std::vector<NetTensor> & tensors) {
         if (info.role != Role::weight) continue;
         const auto & k = info.k;
         const auto & dims = t.shape;
+        const bool bf16 = !reference || t.dtype == "BF16";
+        const bool q8 = !reference || t.dtype == "Q8_0";
         auto matrix = [&](int64_t out, int64_t in) {
             return dims.size() == 2 && dims[0] == out && dims[1] == in;
         };
-        if (k == "img.in" || k == "x.embedder") input = matrix(4096, 128) && t.dtype == "BF16";
-        if (k == "txt.in" || k == "context.embedder") text = matrix(4096, 12288) && t.dtype == "BF16";
+        if (k == "img.in" || k == "x.embedder") input = matrix(4096, 128) && bf16;
+        if (k == "txt.in" || k == "context.embedder") text = matrix(4096, 12288) && bf16;
         for (const char * prefix : { "double.blocks.", "transformer.blocks." }) {
             const int i = index_after(k, prefix);
             if (i < 0) continue;
             if (size_t(i) >= dual.size()) return KleinPart::none;
             const auto part = after_index(k, prefix);
-            if (t.dtype == "BF16" && ((part == "img.attn.qkv" && matrix(12288, 4096)) ||
-                                       (part == "attn.to.q" && matrix(4096, 4096)))) dual.set(i);
+            if (bf16 && ((part == "img.attn.qkv" && matrix(12288, 4096)) ||
+                          (part == "attn.to.q" && matrix(4096, 4096)))) dual.set(i);
         }
         for (const char * prefix : { "single.blocks.", "single.transformer.blocks." }) {
             const int i = index_after(k, prefix);
@@ -633,25 +637,25 @@ KleinPart klein_part_of(const std::vector<NetTensor> & tensors) {
             if (size_t(i) >= single.size()) return KleinPart::none;
             const auto part = after_index(k, prefix);
             if ((part == "linear1" || part == "attn.to.qkv.mlp.proj") &&
-                matrix(36864, 4096) && t.dtype == "BF16") single.set(i);
+                matrix(36864, 4096) && bf16) single.set(i);
         }
         if (k == "token.embd" || k == "model.embed.tokens") {
-            table = dims.size() == 2 && dims[0] > 100000 && dims[1] == 4096 && t.dtype == "Q8_0";
+            table = dims.size() == 2 && dims[0] > 100000 && dims[1] == 4096 && q8;
         }
         for (const char * prefix : { "blk.", "model.layers." }) {
             const int i = index_after(k, prefix);
             if (i < 0) continue;
             if (size_t(i) >= query.size()) return KleinPart::none;
             const auto part = after_index(k, prefix);
-            if ((part == "attn.q" || part == "self.attn.q.proj") && matrix(4096, 4096) && t.dtype == "Q8_0")
+            if ((part == "attn.q" || part == "self.attn.q.proj") && matrix(4096, 4096) && q8)
                 query.set(i);
-            if ((part == "attn.k" || part == "self.attn.k.proj") && matrix(1024, 4096) && t.dtype == "Q8_0")
+            if ((part == "attn.k" || part == "self.attn.k.proj") && matrix(1024, 4096) && q8)
                 key.set(i);
             if ((part == "attn.q.norm" || part == "self.attn.q.norm") && dims.size() == 1 && dims[0] == 128)
                 norm.set(i);
         }
         if (dims.size() == 4 && dims[2] == 3 && dims[3] == 3 &&
-            (t.dtype == "F16" || t.dtype == "BF16" || t.dtype == "F32")) {
+            (!reference || t.dtype == "F16" || t.dtype == "BF16" || t.dtype == "F32")) {
             if (ends(k, "encoder.conv.out") && dims[0] == 64 && dims[1] > 0) encoder = true;
             if (ends(k, "decoder.conv.in") && dims[0] > 0 && dims[1] == 32) decoder = true;
         }
@@ -660,6 +664,10 @@ KleinPart klein_part_of(const std::vector<NetTensor> & tensors) {
     if (table && query.all() && key.all() && norm.all() && !input && !decoder) return KleinPart::llm;
     if (encoder && decoder && !input && !table) return KleinPart::vae;
     return KleinPart::none;
+}
+
+KleinPart klein_part_of(const std::vector<NetTensor> & tensors) {
+    return klein_layout(tensors, true);
 }
 
 namespace {
@@ -671,6 +679,7 @@ struct Seen {
     NetFormat          format;
     std::string        precision;
     KleinPart          klein = KleinPart::none;
+    KleinPart          layout = KleinPart::none;
     ComponentHeader    header{};
 };
 
@@ -719,6 +728,10 @@ bool seen(const std::string & path, Seen & out) {
         if (out.format.loads && ((out.family == "FLUX.2 Klein 9B" && out.precision == "BF16") ||
                                  (out.part == "text encoder" && out.precision == "Q8_0") || out.part == "VAE"))
             out.klein = klein_part_of(tensors);
+        out.layout = out.klein;
+        if (out.layout == KleinPart::none && out.format.loads && !out.header.conflict && !out.header.adapter &&
+            (out.family == "FLUX.2 Klein 9B" || out.part == "text encoder" || out.part == "VAE"))
+            out.layout = klein_layout(tensors, false);
     } else {
         // Do not mistake a truncated tensor header for an unfamiliar
         // but usable part. Other container types keep their old fallback.
@@ -752,8 +765,12 @@ bool klein_9b_component(const std::string & path, const std::string & role) {
     if (!seen(path, s) || !s.size || !s.format.loads || s.header.conflict) return false;
     // A small adapter may carry only a shared FLUX hint. Neither a full
     // component nor an adapter for another family can substitute for it.
-    if (role == "lora") return !s.header.primary && starts("FLUX.2 Klein 9B", s.family);
-    return !s.header.adapter && (s.part.empty() || s.part == role);
+    if (role == "lora")
+        return !s.header.primary && (s.header.adapter || s.part.empty()) && starts("FLUX.2 Klein 9B", s.family);
+    if (s.header.adapter || s.part != role) return false;
+    if (role == "text encoder") return s.layout == KleinPart::llm;
+    if (role == "VAE") return s.layout == KleinPart::vae;
+    return role == "diffusion model" && s.layout == KleinPart::diffusion;
 }
 
 bool moss_component(const std::string & path, const std::string & role) {

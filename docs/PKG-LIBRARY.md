@@ -75,10 +75,11 @@ per-visit revision to keep the selected preset and adapter strengths
 consistent from standby to the memory check. The revision does not
 verify the contents of the weights.
 
-For custom Klein 9B presets, the title also checks known component
-dimensions from cached tensor headers. These include the encoder width
-of 4096, image and conditioning inputs of 128 and 12288, and the VAE's
-32 latent channels. A complete model in the adapter slot or a LoRA in a
-primary slot is rejected when its tensor keys identify the mismatch.
-The check accepts different precisions with compatible dimensions.
-A `tight` fit for an unmeasured configuration is not a memory guarantee.
+For custom Klein 9B presets the title checks the same block structure
+at other precisions. It checks all 8 double and 24 single blocks, both
+inputs (128 and 12288), the 36 Qwen3 layers including query normalization,
+the 4096-wide embedding with its padding token, and both sides of the
+32-channel VAE. CLIP, T5, Qwen3.5 and a Wan VAE cannot stand in for these
+components. The header check rejects a recognized primary component in
+the LoRA slot and a recognized LoRA in a primary slot. It does not read
+the complete payload. A `tight` fit still needs a test on the device.

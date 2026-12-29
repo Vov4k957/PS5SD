@@ -190,6 +190,22 @@ void test_packaged_klein() {
     tensor_header(pkg::root() / "incompatible.gguf", other_llm);
     assert(net_part((pkg::root() / "incompatible.gguf").string()) == "text encoder");
     reject_components(net_line + "--llm\nincompatible.gguf\n" + vae_line);
+    // A generic text encoder or VAE must not pass just because the role
+    // matches. In particular T5-XXL can also be 4096 wide.
+    tensor_header(pkg::root() / "clip.safetensors", {
+        {"text_model.encoder.layers.0.self_attn.q_proj.weight", {768, 768}, "F16"}});
+    tensor_header(pkg::root() / "t5.safetensors", {
+        {"encoder.block.0.layer.0.SelfAttention.q.weight", {4096, 4096}, "F16"}});
+    tensor_header(pkg::root() / "t5.gguf", {
+        {"token_embd.weight", {32128, 4096}, "Q8_0"}, {"enc.blk.0.attn_q.weight", {4096, 4096}, "Q8_0"}});
+    tensor_header(pkg::root() / "table-only.gguf", {{"token_embd.weight", {151936, 4096}, "Q8_0"}});
+    for (const std::string file : {"clip.safetensors", "t5.safetensors", "t5.gguf", "table-only.gguf"}) {
+        assert(net_part((pkg::root() / file).string()) == "text encoder");
+        reject_components(net_line + "--llm\n" + file + "\n" + vae_line);
+    }
+    tensor_header(pkg::root() / "wan.safetensors", {{"decoder.conv1.weight", {384, 16, 3, 3, 3}, "F16"}});
+    assert(net_part((pkg::root() / "wan.safetensors").string()) == "VAE");
+    reject_components(net_line + llm_line + "--vae\nwan.safetensors\n");
     // MOSS-Image uses Qwen3.5. Its 9B encoder is 4096 wide too but has
     // recurrent layers absent from the Qwen3 encoder used by Klein.
     for (const auto& pair : {std::pair{"hybrid.gguf", "blk.0.ssm_conv1d.weight"},
@@ -203,7 +219,19 @@ void test_packaged_klein() {
 
     tensor_header(pkg::root() / "other-vocabulary.gguf", {{"token_embd.weight", {248320, 4096}, "Q8_0"}});
     reject_components(net_line + "--llm\nother-vocabulary.gguf\n" + vae_line);
+    other_llm = klein_fixtures::text();
+    other_llm.front().shape[0] = 151643;
+    tensor_header(pkg::root() / "no-pad-token.gguf", other_llm);
+    reject_components(net_line + "--llm\nno-pad-token.gguf\n" + vae_line);
+    other_llm.front().shape[0] = 151936;
+    other_llm.pop_back();
+    tensor_header(pkg::root() / "missing-norm.gguf", other_llm);
+    reject_components(net_line + "--llm\nmissing-norm.gguf\n" + vae_line);
     auto other_net = klein_fixtures::diffusion();
+    other_net.pop_back();
+    tensor_header(pkg::root() / "missing-block.safetensors", other_net);
+    reject_components("--diffusion-model\nmissing-block.safetensors\n" + llm_line + vae_line);
+    other_net = klein_fixtures::diffusion();
     other_net[1].shape[1] = 7680;
     tensor_header(pkg::root() / "condition-7680.safetensors", other_net);
     reject_components("--diffusion-model\ncondition-7680.safetensors\n" + llm_line + vae_line);
@@ -235,6 +263,17 @@ void test_packaged_klein() {
     tensor_header(pkg::root() / "vae-half.safetensors", half_vae);
     std::ofstream(custom) << net_line + "--llm\ntext-half.safetensors\n--vae\nvae-half.safetensors\n";
     assert(chat_load_preset(lib, variant, current, variant));
+    auto hf = half_llm;
+    hf.front().name = "model.embed_tokens.weight";
+    for (int i = 0; i < 36; ++i) {
+        const auto prefix = "model.layers." + std::to_string(i) + ".self_attn.";
+        hf[1 + 3 * i].name = prefix + "q_proj.weight";
+        hf[2 + 3 * i].name = prefix + "k_proj.weight";
+        hf[3 + 3 * i].name = prefix + "q_norm.weight";
+    }
+    tensor_header(pkg::root() / "hf.safetensors", hf);
+    std::ofstream(custom) << net_line + "--llm\nhf.safetensors\n" + vae_line;
+    assert(chat_load_preset(lib, variant, current, variant));
 
     // A real file with a valid scale is insufficient if the adapter
     // targets the wrong hidden width. Disabled adapters remain irrelevant.
@@ -255,6 +294,9 @@ void test_packaged_klein() {
     reject_components(replaced("styles/broken.safetensors:1"));
     tensor_header(adapter.parent_path() / "whole.safetensors", klein_fixtures::diffusion());
     reject_components(replaced("styles/whole.safetensors:1"));
+    fs::copy_file(pkg::root() / "clip.safetensors", adapter.parent_path() / "clip.safetensors",
+                  fs::copy_options::overwrite_existing);
+    reject_components(replaced("styles/clip.safetensors:1"));
     // Family and precision alone cannot distinguish an adapter from a
     // complete 9B network. Check both directions outside the BF16 recipe.
     auto half_net = klein_fixtures::diffusion();
