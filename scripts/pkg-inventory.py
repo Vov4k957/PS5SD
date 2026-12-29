@@ -39,6 +39,18 @@ def library_files(base):
             yield path
 
 
+def check_ranges(ranges):
+    # Descriptors can come in any order. Padding and empty tensors are legal.
+    ranges.sort()
+    previous = 0
+    for start, end in ranges:
+        if start == end:
+            continue
+        if start < previous:
+            raise ValueError("overlapping tensor data")
+        previous = end
+
+
 def gguf_tensors(stream, total):
     """Read only GGUF descriptors. Skip metadata payloads, including string arrays."""
     def take(n):
@@ -90,18 +102,25 @@ def gguf_tensors(stream, total):
 
     types = {0: "F32", 1: "F16", 8: "Q8_0", 30: "BF16"}
     last = 0
+    names, ranges = set(), []
     for _ in range(count):
         key, rank = name(), uint(4)
+        if key in names:
+            raise ValueError("duplicate GGUF tensor name")
+        names.add(key)
         if rank > 8:
             raise ValueError("invalid GGUF rank")
         shape = tuple(uint() for _ in range(rank))[::-1]
         kind, offset = uint(4), uint()
         dtype = types.get(kind, f"ggml_{kind}")
-        last = max(last, offset + tensor_size(shape, dtype))
+        end = offset + tensor_size(shape, dtype)
+        ranges.append((offset, end))
+        last = max(last, end)
         yield key, shape, dtype
     start = (stream.tell() + alignment - 1) & -alignment
     if start + last > total:
         raise ValueError("truncated GGUF tensor data")
+    check_ranges(ranges)
 
 
 def tensor_size(shape, dtype):
@@ -117,12 +136,19 @@ def tensor_size(shape, dtype):
 
 
 def safe_tensors(stream, total):
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate safetensors key")
+        return obj
+
     n = int.from_bytes(stream.read(8), "little")
     if not 2 <= n <= min(100 << 20, total - 8):
         raise ValueError("invalid safetensors header length")
-    header = json.loads(stream.read(n))
+    header = json.loads(stream.read(n), object_pairs_hook=unique_keys)
     if not isinstance(header, dict):
         raise ValueError("expected a safetensors header")
+    ranges = []
     for key, info in header.items():
         if key == "__metadata__":
             continue
@@ -135,7 +161,9 @@ def safe_tensors(stream, total):
         expected = tensor_size(shape, dtype)
         if not 0 <= start <= end <= total - 8 - n or (expected and end - start != expected):
             raise ValueError("invalid or truncated safetensors data")
+        ranges.append((start, end))
         yield key, shape, dtype
+    check_ranges(ranges)
 
 
 def validate_layout(stream, total, role):

@@ -66,6 +66,8 @@ void test_klein_components() {
     text.front().dtype = "Q8_0";
     text.push_back({"blk.36.attn_q.weight", {4096, 4096}, "Q8_0"});
     check(klein_part_of(text) == KleinPart::none, "wrong encoder depth");
+    text.back().name = "blk.4294967296.attn_q.weight";
+    check(klein_part_of(text) == KleinPart::none, "oversized layer must not alias block zero");
     text.pop_back();
     text.pop_back();
     check(klein_part_of(text) == KleinPart::none, "missing Qwen3 normalization");
@@ -337,6 +339,35 @@ void test_files() {
               counters.values[perf::gguf_buffered_skips] == (on ? 5 : 0) &&
               counters.values[perf::gguf_seeks] == (on ? 1 : 6), "GGUF buffered and large skips");
     }
+    // The title and the package tool must agree on the descriptor layout.
+    for (uint32_t version : {2u, 4u}) {
+        std::fstream f(gg, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(4);
+        f.write(reinterpret_cast<const char*>(&version), sizeof version);
+        f.close();
+        T parsed;
+        check(read_net_tensors(gg.u8string(), parsed) == (version == 2), "only GGUF v2/v3 headers");
+    }
+    // A corrupt width must not reach the multiplications in the FLUX detector.
+    const uint64_t huge = UINT64_C(1) << 62;
+    T oversized;
+    {
+        std::ofstream f(gg, std::ios::binary);
+        auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+        auto u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char *>(&v), 8); };
+        f << "GGUF";
+        u32(3); u64(1); u64(0); u64(1); f << "x";
+        u32(2); u64(huge); u64(128); u32(30); u64(0);
+    }
+    check(!read_net_tensors(gg.u8string(), oversized), "reject oversized GGUF dimensions");
+    {
+        const auto raw = nlohmann::json{{"x", {{"shape", {128, huge}}, {"dtype", "BF16"}}}}.dump();
+        const uint64_t bytes = raw.size();
+        std::ofstream f(st, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(&bytes), 8);
+        f << raw;
+    }
+    check(!read_net_tensors(st.u8string(), oversized), "reject oversized safetensors dimensions");
     // A length that wraps to zero would make a damaged array look empty.
     const auto invalid = dir / "overflow.gguf";
     {

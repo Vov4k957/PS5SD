@@ -98,6 +98,34 @@ class Layout(unittest.TestCase):
         with self.assertRaises(ValueError):
             pkg.validate_layout(io.BytesIO(struct.pack("<Q", len(raw)) + raw), len(raw) + 8 + payload, "vae")
 
+    def test_overlapping_data_and_duplicate_names(self):
+        vae = components()["vae"]
+        data, payload = header(vae, False)
+        doc = json.loads(data[8:])
+        # JSON object order need not match physical weight order.
+        def safe(obj):
+            raw = json.dumps(obj).encode()
+            return struct.pack("<Q", len(raw)) + raw
+
+        reversed_data = safe(dict(reversed(doc.items())))
+        pkg.validate_layout(io.BytesIO(reversed_data), len(reversed_data) + payload, "vae")
+        second = doc[vae[1][0]]
+        second["data_offsets"] = [pos - 4 for pos in second["data_offsets"]]
+        overlap = safe(doc)
+        raw = data[8:-1] + b", " + data[9:]
+        duplicate = struct.pack("<Q", len(raw)) + raw
+
+        text = components()["llm"]
+        gguf, size = header(text, True)
+        name, shape, _ = text[-1]
+        offset = gguf.rindex(name.encode()) + len(name) + 4 + 8 * len(shape) + 4
+        alias = gguf[:offset] + struct.pack("<Q", 0) + gguf[offset + 8:]
+        repeated, extra = header(text + [text[-1]], True)
+        for role, broken, length in (("vae", overlap, payload), ("vae", duplicate, payload),
+                                     ("llm", alias, size), ("llm", repeated, extra)):
+            with self.subTest(role=role, header=len(broken)), self.assertRaises(ValueError):
+                pkg.validate_layout(io.BytesIO(broken), len(broken) + length, role)
+
 
 class Inventory(unittest.TestCase):
     def setUp(self):

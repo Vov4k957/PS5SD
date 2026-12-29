@@ -107,7 +107,7 @@ bool read_gguf(std::ifstream & in, std::vector<NetTensor> & out) {
     const uint32_t version = r.get<uint32_t>();
     const uint64_t n_t     = r.get<uint64_t>();
     const uint64_t n_kv    = r.get<uint64_t>();
-    if (r.bad || version < 2 || n_t > 200000 || n_kv > 100000) {
+    if (r.bad || (version != 2 && version != 3) || n_t > 200000 || n_kv > 100000) {
         return false;
     }
     for (uint64_t i = 0; i < n_kv && !r.bad; i++) {
@@ -122,7 +122,9 @@ bool read_gguf(std::ifstream & in, std::vector<NetTensor> & out) {
             return false;
         }
         for (uint32_t d = 0; d < nd; d++) {
-            t.shape.push_back((int64_t) r.get<uint64_t>());
+            const auto dim = r.get<uint64_t>();
+            if (dim > INT32_MAX) return false;
+            t.shape.push_back(static_cast<int64_t>(dim));
         }
         std::reverse(t.shape.begin(), t.shape.end());  // ggml's ne[0] is torch's last dimension
         // Numeric type ids from the pinned ggml.h. Preserve unknown ids
@@ -203,7 +205,8 @@ bool read_safetensors(std::ifstream & in, std::vector<NetTensor> & out, ComfyQua
         NetTensor t;
         t.name = kv.key();
         for (const auto & d : *it) {
-            t.shape.push_back(d.is_number_integer() ? d.get<int64_t>() : 0);
+            if (!d.is_number_integer() || d.get<uint64_t>() > INT32_MAX) return false;
+            t.shape.push_back(d.get<int64_t>());
         }
         const auto dt = kv.value().find("dtype");
         if (dt != kv.value().end() && dt->is_string()) {
@@ -281,7 +284,10 @@ int index_after(const std::string & k, const std::string & prefix) {
     if (!starts(k, prefix) || k.size() <= prefix.size() || !std::isdigit((unsigned char) k[prefix.size()])) {
         return -1;
     }
-    return std::atoi(k.c_str() + prefix.size());
+    // The family detector adds one for the layer count. Saturate oversized
+    // indices instead of wrapping a corrupt name to a valid Klein block.
+    const auto index = std::strtoul(k.c_str() + prefix.size(), nullptr, 10);
+    return static_cast<int>(std::min<unsigned long>(index, (std::numeric_limits<int>::max)() - 1));
 }
 
 // The rest after "<prefix><number>.", or "" when k does not start so.
