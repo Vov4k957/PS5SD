@@ -290,7 +290,7 @@ def preset_paths(text, *, indexes=None):
                 adapters = [w[6:] for w in value.split() if w.startswith("loras=")]
         elif line:
             args.append(line)
-    found = False
+    assigned = {}
     lines = iter(args)
     for line in lines:
         flag, eq, value = line.partition("=")
@@ -306,15 +306,23 @@ def preset_paths(text, *, indexes=None):
         name = value.removeprefix("/app0/models/")
         if not plain_name(name):
             raise ValueError(f"missing or external path for {flag}")
-        found |= flag in ("-m", "--model", "--diffusion-model")
+        # sd-server takes the last value for each of these destinations.
+        # An alias may be used on its own, never to shadow another value.
+        role = {"-m": "--model", "--qwen2vl": "--llm"}.get(flag, flag)
+        if role in ("--model", "--diffusion-model", "--llm", "--vae"):
+            if role in assigned:
+                raise ValueError(f"repeated model option {role}")
+            assigned[role] = name
         path = "models/" + name
         # The loader accepts any .json weight index, regardless of its
         # basename. A tokenizer is JSON data and never a weight map.
         if indexes is not None and flag != "--tokenizer" and name.endswith(".json"):
             indexes.add(path)
         yield path
-    if not found:
+    if "--model" not in assigned and "--diffusion-model" not in assigned:
         raise ValueError("preset has no main model")
+    if assigned.get("--model") == assigned.get("--diffusion-model"):
+        raise ValueError("the same network is named twice")
     if len(adapters) > 1:
         raise ValueError("repeated LoRA list")
     if adapters:

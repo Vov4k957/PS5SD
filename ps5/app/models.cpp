@@ -148,6 +148,9 @@ std::vector<std::pair<std::string, std::string>> weight_files(const std::vector<
         const auto eq = args[i].find('=');
         auto key = args[i].substr(0, eq);
         if (!is_model_path_option(key)) continue;
+        // sd-server writes both spellings to llm_path. A second spelling
+        // must not replace the first encoder after a successful check.
+        if (key == "--qwen2vl") key = "--llm";
         std::string value;
         if (eq != std::string::npos) value = args[i].substr(eq + 1);
         else if (i + 1 < args.size()) value = args[++i];
@@ -908,9 +911,17 @@ std::string part_reason(const ModelEntry & e) {
     if (preset_family == "FLUX.2 Klein 9B") {
         // The two Qwen encoders can share a directory and an embedding
         // width. Reject known mismatches before dropping a working model.
-        bool llm = false, vae = false;
+        bool llm = false, vae = false, tiny = false;
+        std::string checkpoint, diffusion;
         for (const auto & file : weight_files(e.args)) {
-            if (file.first == "llm") {
+            if (file.first == "model" || file.first == "diffusion-model") {
+                auto & path = file.first == "model" ? checkpoint : diffusion;
+                if (!path.empty() || file.second.empty())
+                    return "FLUX.2 Klein 9B has a repeated or empty model option.";
+                path = file.second;
+            } else if (file.first == "tae" || file.first == "taesd") {
+                tiny = std::find(e.args.begin(), e.args.end(), "--taesd-preview-only") == e.args.end();
+            } else if (file.first == "llm") {
                 if (llm || klein_9b_conflict(file.second, "text encoder"))
                     return "FLUX.2 Klein 9B needs one Qwen3 8B text encoder (--llm). "
                            "Check for a Qwen3.5 encoder from MOSS-Image.";
@@ -920,6 +931,15 @@ std::string part_reason(const ModelEntry & e) {
                     return "FLUX.2 Klein 9B needs one FLUX.2 VAE with 32 latent channels (--vae).";
                 vae = true;
             }
+        }
+        // A separate full checkpoint can supply components. Require explicit
+        // paths only for a recognized standalone network, never from its name.
+        if (!checkpoint.empty() && !diffusion.empty()) {
+            if (checkpoint == diffusion) return "FLUX.2 Klein 9B names the same network twice.";
+        } else if ((!llm || (!vae && !tiny)) &&
+                   klein_9b_component(checkpoint.empty() ? diffusion : checkpoint, "diffusion model")) {
+            if (!llm) return "FLUX.2 Klein 9B needs a Qwen3 8B text encoder (--llm).";
+            return "FLUX.2 Klein 9B needs a FLUX.2 VAE with 32 latent channels (--vae).";
         }
     }
     if (preset_family == "MOSS-Image") {

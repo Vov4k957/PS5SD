@@ -31,11 +31,16 @@ Keep adapter paths relative to `loras/`.
 When you select a preset, its model paths take precedence over old
 entries in `server-args.txt`, including `--llm=...` and `--tokenizer=...`.
 Before switching away from a working model, PS5SD checks a manual
-Klein 9B preset for repeated encoder or VAE options and known incompatible
-headers. A Qwen3.5 encoder from MOSS-Image is incompatible even if the
-embedding width matches. The title repeats the check at startup. The
-loader still handles unknown layouts and sharded weights in manual mode.
-Reserved chat visits have the stricter checks below.
+Klein 9B preset for repeated model, encoder or VAE options and known
+incompatible headers. A Qwen3.5 encoder from MOSS-Image is incompatible
+even if the embedding width matches. The title repeats the check at startup.
+
+For a recognized standalone Klein 9B network, include a Qwen3 8B encoder
+and a FLUX.2 VAE. Without a separate full checkpoint, missing components
+stop the switch. An explicitly requested alternate decoder in manual mode
+can supply decoding unless it is restricted to previews. The loader still
+handles unknown layouts and sharded weights in manual mode. Reserved chat
+visits require the complete components described below.
 
 To check an unpacked directory before building a title, pass each
 writable preset explicitly. Presets may use relative model names or
@@ -43,6 +48,13 @@ absolute `/app0/models/` paths. The latter pin the packaged files.
 Both a model option followed by its value on the next line and
 `--llm=/app0/models/text_encoders/encoder.gguf` are supported. The title
 also accepts `--params-backend=diffusion=disk` as a single line.
+
+Use only one spelling for the encoder. The loader assigns both `--llm`
+and its older alias `--qwen2vl` to the same field. A second assignment
+can change which encoder loads. The inventory check rejects repeats of
+either spelling, duplicate model or VAE options, and the same weight
+named as both `--model` and `--diffusion-model`. It checks the paths
+declared in the preset. The title checks component roles at runtime.
 
 ~~~sh
 python3 scripts/pkg-inventory.py path/to/PPSA99576 --check-presets-only --preset path/to/klein.txt --preset path/to/moss.txt

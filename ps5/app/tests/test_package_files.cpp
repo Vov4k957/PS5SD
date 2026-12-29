@@ -211,6 +211,17 @@ void test_packaged_klein() {
     raw_klein.files = { (pkg::root() / net).u8string() };
     assert(part_reason(raw_klein).find("Qwen3 8B") != std::string::npos);
     assert(manual_issue(text).empty());
+    assert(manual_issue(net_line + llm_line).find("--vae") != std::string::npos);
+    assert(manual_issue(net_line + vae_line).find("--llm") != std::string::npos);
+    assert(manual_issue("-m\n" + net + "\n" + vae_line).find("--llm") != std::string::npos);
+    assert(!manual_issue(text + net_line).empty());
+    assert(!manual_issue(text + "-m\n" + net + "\n").empty());
+    // Manual mode leaves an explicit alternate decoder or full checkpoint to the loader.
+    assert(manual_issue(net_line + llm_line + "--tae\n" + vae + "\n").empty());
+    assert(!manual_issue(net_line + llm_line + "--taesd\n" + vae + "\n--taesd-preview-only\n").empty());
+    std::ofstream(pkg::root() / "custom.ckpt") << "unknown";
+    assert(manual_issue(net_line + "-m\ncustom.ckpt\n").empty());
+    fs::remove(pkg::root() / "custom.ckpt");
     assert(manual_issue(text + llm_line).find("--llm") != std::string::npos);
     assert(manual_issue(text + vae_line).find("--vae") != std::string::npos);
     assert(manual_issue(net_line + llm_line + "--vae\n" + llm + "\n").find("--vae") != std::string::npos);
@@ -257,6 +268,15 @@ void test_packaged_klein() {
     reject_components(net_line + llm_line + "--vae\nwan.safetensors\n");
     // MOSS-Image uses Qwen3.5. Its 9B encoder is 4096 wide too but has
     // recurrent layers absent from the Qwen3 encoder used by Klein.
+    // sd-server gives both flags the same destination. A lone legacy
+    // spelling is valid. Two spellings must not select different weights.
+    const std::string alias = "--qwen2vl=" + llm + "\n";
+    assert(manual_issue(net_line + alias + vae_line).empty());
+    std::ofstream(custom) << net_line + alias + vae_line;
+    assert(chat_load_preset(lib, variant, current));
+    assert(weight_files(current.args).at(1).first == "llm");
+    assert(!manual_issue(text + alias).empty());
+    reject_components(text + alias);
     for (const auto& pair : {std::pair{"hybrid.gguf", "blk.0.ssm_conv1d.weight"},
                              std::pair{"hybrid.safetensors", "model.layers.0.linear_attn.conv1d.weight"}}) {
         const klein_fixtures::List hybrid{{"token_embd.weight", {248320, 4096}, "Q8_0"},
@@ -265,6 +285,12 @@ void test_packaged_klein() {
         assert(net_part((pkg::root() / pair.first).string()) == "text encoder");
         assert(manual_issue(net_line + "--llm=" + pair.first + "\n" + vae_line).find("Qwen3") != std::string::npos);
         reject_components(net_line + "--llm\n" + pair.first + "\n" + vae_line);
+        const std::string other = "--qwen2vl\n" + std::string(pair.first) + "\n";
+        assert(!manual_issue(text + other).empty());
+        assert(!manual_issue(other + text).empty());
+        assert(!manual_issue(net_line + other + vae_line).empty());
+        reject_components(text + other);
+        reject_components(other + text);
     }
 
     tensor_header(pkg::root() / "other-vocabulary.gguf", {{"token_embd.weight", {248320, 4096}, "Q8_0"}});
@@ -480,6 +506,8 @@ void test_moss_preset() {
         return part_reason(e);
     };
     assert(issue(net + enc + tok + vae).empty());
+    assert(issue(net + "--qwen2vl=moss-text.gguf\n" + tok + vae).empty());
+    assert(!issue(net + enc + tok + vae + "--qwen2vl=klein-text.gguf\n").empty());
     assert(issue(net + "--llm\nmoss-text.safetensors\n" + tok + vae).empty());
     assert(issue(net + enc + vae).find("--tokenizer") != std::string::npos);
     assert(issue(net + tok + vae).find("--llm") != std::string::npos);

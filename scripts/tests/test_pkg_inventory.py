@@ -207,6 +207,22 @@ class Inventory(unittest.TestCase):
                 self.assertEqual(self.file.read_bytes(), original)
         self.assertNotIn(b"portrait", original)
 
+    def test_preset_rejects_repeated_model_and_encoder_arguments(self):
+        net, text, vae = self.names
+        base = Path(self.preset())
+        original = base.read_text(encoding="utf-8")
+        base.write_text(original.replace("--llm=", "--qwen2vl="), encoding="utf-8")
+        self.command("--check-presets-only", "--preset", str(base))
+        self.command("--seal", "--preset", str(base))
+        saved = self.file.read_bytes()
+        for option in ("--qwen2vl=" + text, "--qwen2vl\n" + net, "--llm=" + text,
+                       "--diffusion-model=" + net, "-m\n/app0/models/" + net, "--vae\n" + vae):
+            with self.subTest(option=option):
+                base.write_text(original + option + "\n", encoding="utf-8")
+                self.rejected("--check-presets-only", "--preset", str(base))
+                self.rejected("--seal", "--preset", str(base))
+                self.assertEqual(self.file.read_bytes(), saved)
+
     def test_preset_paths_match_title_case_and_cannot_escape(self):
         for name in (self.names[0].upper(), "../eboot.bin", "a/../eboot.bin", "C:/outside", "a\\b", "README.txt",
                      "/app0/loras/README.txt", "a//b", "https://example.invalid/x", "empty.gguf"):
