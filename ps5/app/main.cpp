@@ -1153,7 +1153,8 @@ void start_thread(std::function<void()> & fn);  // below
 // screen's model and phase, and the preset's settings as the request defaults.
 // True when it loaded.
 bool load_plan(const ServerPlan & plan, bool standby) {
-    if (ps5sd::perf::segment_reads() || ps5sd::perf::memory_policy()) ps5sd_weights_trim(false);
+    // The package cache can outlive a reader even with segment mode off.
+    ps5sd_weights_trim(false);
     ps5sd::photo_cache().clear();
     klein::configure({}, {});
     g_standby = standby;

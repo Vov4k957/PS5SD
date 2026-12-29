@@ -268,9 +268,15 @@ struct Retained {
             if (e.age < oldest->age) oldest = &e;
         }
         if (!save || !data) return false;
+        // Retention is optional. A failed key allocation must not discard
+        // a verified read or reserve a new block under memory pressure.
+        try {
+            oldest->path = path;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         if (!oldest->data) oldest->data = static_cast<uint8_t*>(std::malloc(Reader::block));
         if (!oldest->data) return false;
-        oldest->path = path;
         oldest->start = start;
         oldest->bytes = bytes;
         std::memcpy(oldest->data, data, bytes);

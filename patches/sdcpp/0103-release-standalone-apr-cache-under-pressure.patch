@@ -1,0 +1,47 @@
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -905,22 +905,22 @@
+         // CPU/APR buffers free physical memory, never model budget. Avoid
+         // discarding them on an accounting limit alone, and do not wait
+         // for an outstanding read to keep the current segment resident.
+-        auto reclaim_idle = [&]() {
++        auto reclaim_caches = [&](bool idle_only) {
+             auto available = capacity();
+             if (available.fits()) return true;
+             if (!available.valid || available.required_device_bytes <= available.available_device_bytes) return false;
+-            if (ps5sd_weights_trim(true)) {
++            if (ps5sd_weights_trim(idle_only)) {
+                 available = capacity();
+                 if (available.fits(true)) return true;
+-                if (available.required_device_bytes <= available.available_device_bytes) return false;
++                if (!available.valid || available.required_device_bytes <= available.available_device_bytes) return false;
+             }
+             if (ps5sd::photo_cache().clear()) {
+                 ps5sd::perf::add(ps5sd::perf::cache_trims);
+                 return capacity().fits(true);
+             }
+             return false;
+         };
+-        if (phase_memory && reclaim_idle()) return true;
++        if (phase_memory && reclaim_caches(true)) return true;
+ #endif
+         auto protected_weights = protected_params;
+         protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
+@@ -980,13 +980,9 @@
+             }
+         }
+ #if defined(__PROSPERO__)
+-        if (phase_memory || ps5sd::perf::segment_reads() || ps5sd::perf::flag("PS5SD_PHOTO_CACHE")) {
+-            const auto need = capacity();
+-            if (need.valid && need.required_device_bytes > need.available_device_bytes) {
+-                if (ps5sd::photo_cache().clear()) ps5sd::perf::add(ps5sd::perf::cache_trims);
+-                if (phase_memory || ps5sd::perf::segment_reads()) ps5sd_weights_trim(false);
+-            }
+-        }
++        // Retained APR blocks can be enabled without either segment reads
++        // or phase-based eviction. Only wait for a hint as a last resort.
++        if (reclaim_caches(false)) return true;
+ #endif
+         auto available = capacity();
+         if (available.fits(true)) {
