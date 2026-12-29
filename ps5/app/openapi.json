@@ -839,7 +839,7 @@
         ],
         "operationId": "listModelFiles",
         "summary": "The model files",
-        "description": "Every model file in `/data/PS5SD/models` and its subfolders, and the tokenizers (`.json` in `tokenizers/`), by path, with what each is. The web UI's Make a preset picks a text encoder and a VAE from these. Since 1.8.4.",
+        "description": "Recursively lists model components from /app0/models and the writable model folder, including JSON tokenizers under tokenizers/. A packaged file takes precedence at the same relative path. The web UI uses this list when creating presets.",
         "responses": {
           "200": {
             "description": "The files.",
@@ -855,8 +855,12 @@
                         "properties": {
                           "path": {
                             "type": "string",
-                            "description": "Relative to `/data/PS5SD/models`, with `/`.",
+                            "description": "Path relative to the models folder, with forward slashes.",
                             "example": "text_encoders/Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+                          },
+                          "packaged": {
+                            "type": "boolean",
+                            "description": "True when this component resolves to a read-only file in /app0/models."
                           },
                           "bytes": {
                             "type": "integer"
@@ -1144,7 +1148,7 @@
         ],
         "operationId": "deleteModel",
         "summary": "Delete a library entry",
-        "description": "A saved preset: only its own file. A preset that is a model: its file together with the model files it names; a file stays when another preset or the loaded model uses it. A checkpoint: the file; a checkpoint that a preset names cannot be deleted. The saved presets of the entry go with it. The info file (when it is the title's) and the preview of each deleted model file go with it.",
+        "description": "A saved preset owns only its settings file. Removing a model preset keeps packaged weights and files shared with other presets or the loaded model. A packaged checkpoint cannot be deleted. Deleting a writable checkpoint also removes its saved presets, previews and app-owned metadata.",
         "parameters": [
           {
             "name": "id",
@@ -1219,7 +1223,7 @@
             }
           },
           "409": {
-            "description": "The entry or a preset of it is in use (`in_use`), or a switch is running (`switching`).",
+            "description": "The entry is packaged, in use or protected by a running operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1440,6 +1444,9 @@
               }
             }
           },
+          "409": {
+            "$ref": "#/components/responses/LibraryUnavailable"
+          },
           "404": {
             "description": "There is no such model file (code `not_found`).",
             "content": {
@@ -1617,6 +1624,9 @@
               }
             }
           },
+          "409": {
+            "$ref": "#/components/responses/LibraryUnavailable"
+          },
           "404": {
             "description": "There is no such model file (code `not_found`).",
             "content": {
@@ -1709,6 +1719,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "$ref": "#/components/responses/LibraryUnavailable"
           },
           "404": {
             "description": "`not_found`: Civitai does not know the file (the info file keeps `lookup` `not_found`); `no_model`: the file is not there.",
@@ -1953,7 +1966,7 @@
         ],
         "operationId": "listLoras",
         "summary": "LoRA files",
-        "description": "The LoRA files in `/data/PS5SD/loras` and its subfolders. `family` is the network the LoRA works on, named as a model's `family`. An entry also has `trigger`, `weight`, `base`, `preview`, `info` and `lookup` when they are known (since 1.8.0; see `GET /ps5sd/v1/app/loras/info/{path}`).",
+        "description": "Lists LoRAs from /app0/loras and the writable LoRA folder. Packaged files take precedence at identical relative paths. Additional fields such as trigger, weight and preview come from the writable metadata folder.",
         "responses": {
           "200": {
             "description": "The LoRA files.",
@@ -1985,7 +1998,7 @@
         ],
         "operationId": "deleteLora",
         "summary": "Delete a LoRA file",
-        "description": "Deletes one LoRA file, its info file (`<name>.json`) and its `<name>.preview.*` images.",
+        "description": "Deletes a writable LoRA with its info file and preview. A packaged LoRA returns 409 and protects any writable file at the same relative path.",
         "parameters": [
           {
             "name": "path",
@@ -2028,6 +2041,16 @@
               }
             }
           },
+          "409": {
+            "description": "The LoRA belongs to the read-only PKG or storage is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "404": {
             "description": "There is no such route, file, job, download or preset (code `not_found`; `model_not_found` for a model).",
             "content": {
@@ -2048,7 +2071,7 @@
         ],
         "operationId": "getLoraInfo",
         "summary": "What is known about a LoRA",
-        "description": "The activation text, preferred weight, notes, description, base model, source and what Civitai or Hugging Face said, from the LoRA's info file (`<name>.json` next to it, AUTOMATIC1111's keys with a `ps5sd` part for ours). A LoRA without an info file answers just its `path`, and `preview` when an A1111 preview file is there.",
+        "description": "Reads the LoRA info file and preview from writable storage. A packaged LoRA can have metadata at the same relative location without a writable copy of the weights. A missing sidecar returns the path and any available preview.",
         "parameters": [
           {
             "name": "path",
@@ -2250,6 +2273,9 @@
               }
             }
           },
+          "409": {
+            "$ref": "#/components/responses/LibraryUnavailable"
+          },
           "404": {
             "description": "There is no such LoRA (code `not_found`).",
             "content": {
@@ -2270,7 +2296,7 @@
         ],
         "operationId": "lookUpLora",
         "summary": "Look a LoRA up on Civitai or Hugging Face",
-        "description": "Asks, in this order, and stops at the first that knows the file: Civitai's model version when the info file has `ps5sd.civitai.version_id` (or `source` is a Civitai link); Hugging Face when `source` is a Hugging Face link; Civitai by the file's SHA-256 (kept in the info file, computed again only when the file's size or time changed). It fills `activation text` (from `trainedWords` or `instance_prompt`), `description` (the model page as plain text, at most 2000 characters) and `sd version` only when they are empty, refreshes `ps5sd`, and downloads a preview image (the first of up to 6 at Civitai level 2 or less, else the first; at most 4 MB; PNG, JPEG or WebP) unless the LoRA has a preview already. The Civitai token goes along when set. Hashing a large file takes a while. A download into `loras` runs this by itself.",
+        "description": "Looks up the Civitai model version from ps5sd.civitai.version_id or a Civitai source, then a Hugging Face repository from source, then the selected file’s SHA-256 on Civitai. Stops at the first match. Reusing the digest requires a matching path, size and timestamp. A packaged file also needs a matching entry in the inventory. Missing activation text, description (up to 2000 characters) and base model may be filled. Writes metadata and optional previews to writable storage. Keeps an existing preview, otherwise favors an image at Civitai level 2 or below from the first six examples. Images must be PNG, JPEG or WebP up to 4 MB. Uses the Civitai token when configured. LoRA downloads run the lookup automatically. Hashing large files can take a while.",
         "parameters": [
           {
             "name": "path",
@@ -2322,6 +2348,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "$ref": "#/components/responses/LibraryUnavailable"
           },
           "404": {
             "description": "`not_found`: Civitai does not know the file (the info file keeps `lookup` `not_found`); `no_lora`: the LoRA is not there.",
@@ -2519,6 +2548,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "$ref": "#/components/responses/LibraryUnavailable"
           },
           "404": {
             "description": "There is no such LoRA (code `not_found`).",
@@ -6821,7 +6853,7 @@
         ],
         "operationId": "moveModels",
         "summary": "Move the models and LoRAs to another drive",
-        "description": "Moves the folders `models` and `loras`, with every file in them, to `PS5SD/` on another drive, in the background. `what` names one of them to move only that one; a folder that is on the drive already is left out. The model is unloaded; each file is copied through ftpsrv and its size checked; then `/data/PS5SD/storage.txt` names the drive (the models' on its first line, the LoRAs' on a second one when it is another), the app uses its folders, the old copies are deleted and the model loads again. A failure or a cancel before the switch leaves everything where it was; copies made so far stay and are skipped next time, as is a file of 16 MiB or more that is there with the same size (smaller files are always copied). The files to copy plus 1 GiB must be free there. Poll `GET` for the progress.",
+        "description": "Moves one or both writable folders (models and loras) to PS5SD/ on the selected drive. Packaged weights under /app0 stay in the application. Use what to select a single folder. Skips a folder already at the destination. The model unloads while files are copied via ftpsrv and sizes checked. The title updates storage.txt (models on the first line and LoRAs on the second when different), removes old writable copies and reloads the model. A failure or cancellation before the switch keeps the source and any completed copies. A subsequent move can reuse same-size copies of at least 16 MiB. The destination needs space for the files plus 1 GiB. Read progress with GET.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9171,6 +9203,18 @@
     }
   },
   "components": {
+    "responses": {
+      "LibraryUnavailable": {
+        "description": "Writable storage is unavailable or busy. Packaged weights remain read-only.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
     "securitySchemes": {
       "bearer": {
         "type": "http",
@@ -9671,6 +9715,10 @@
                 },
                 "path": {
                   "type": "string"
+                },
+                "packaged": {
+                  "type": "boolean",
+                  "description": "True when the adapter resolves to a read-only file in /app0/loras."
                 },
                 "bytes": {
                   "type": "integer"
@@ -10358,7 +10406,7 @@
               },
               "additionalProperties": true
             },
-            "description": "The LoRAs to use. A path that is not in `/data/PS5SD/loras` fails the request."
+            "description": "Use relative LoRA paths from the server list. Packaged files take precedence. PS5SD_PKG_ONLY=1 requires all selected adapters under /app0/loras. An unresolved path fails the request."
           },
           "embed_image_metadata": {
             "type": "boolean",
@@ -10610,7 +10658,7 @@
               },
               "additionalProperties": true
             },
-            "description": "The LoRAs to use. A path that is not in `/data/PS5SD/loras` fails the request."
+            "description": "Use relative LoRA paths from the server list. Packaged files take precedence. PS5SD_PKG_ONLY=1 requires all selected adapters under /app0/loras. An unresolved path fails the request."
           },
           "embed_image_metadata": {
             "type": "boolean",
@@ -10697,7 +10745,7 @@
               },
               "additionalProperties": true
             },
-            "description": "The LoRAs to use. A path that is not in `/data/PS5SD/loras` fails the request."
+            "description": "Use relative LoRA paths from the server list. Packaged files take precedence. PS5SD_PKG_ONLY=1 requires all selected adapters under /app0/loras. An unresolved path fails the request."
           },
           "embed_image_metadata": {
             "type": "boolean",

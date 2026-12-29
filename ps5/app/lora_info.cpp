@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "klein_package.hpp"
 #include "package_files.hpp"
 #include "lora_info.hpp"
 
@@ -1475,6 +1476,33 @@ bool target_file(const Target & t, const std::string & dir, const std::string & 
     return true;
 }
 
+// A weight in /app0 may have no corresponding directory on writable
+// storage. Only writers may make subfolders, after target_file validates
+// the relative name. Never recreate the root of an absent drive.
+int metadata_directory(const std::string & dir, const std::string & rel, std::string & out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto folder = fs::u8path(dir);
+    if (!fs::is_directory(fs::symlink_status(folder, ec))) {
+        out = err_json("The writable library is unavailable", "conflict");
+        return 409;
+    }
+    const auto parent = fs::u8path(rel).parent_path();
+    for (const auto & part : parent) {
+        folder /= part;
+        auto status = fs::symlink_status(folder, ec);
+        if (status.type() == fs::file_type::not_found) {
+            fs::create_directory(folder, ec);
+            if (!ec) status = fs::symlink_status(folder, ec);
+        }
+        if (ec || !fs::is_directory(status)) {
+            out = err_json("Cannot prepare the metadata folder", "server_error");
+            return 500;
+        }
+    }
+    return 0;
+}
+
 // The sidecar with the catalog's link as its source when it names none.
 Json with_source(Json sidecar, const Target & t) {
     if (!t.known_source.empty() && str_of(ps5sd_const(sidecar), "source").empty()) {
@@ -1530,6 +1558,10 @@ int info_post(const Target & t, const std::string & dir, const std::string & rel
         if (!apply_info_post(probe, j, changed, error)) {
             out = err_json(error, "invalid_request");
             return 400;
+        }
+        if (changed) {
+            status = metadata_directory(dir, rel, out);
+            if (status) return status;
         }
         if (changed && !update_sidecar(file, [&](Json & sc) {
                 bool        ignored = false;
@@ -1641,6 +1673,8 @@ int preview_set(const Target & t, const std::string & dir, const std::string & r
             out = err_json("the app is stopping", "stopping");
             return 503;
         }
+        status = metadata_directory(dir, rel, out);
+        if (status) return status;
         std::string content_type, bytes, error;
         if (!io.get_image || !io.get_image(str_of(image, "url"), content_type, bytes, error)) {
             out = err_json("cannot fetch the image: " + error, "bad_gateway");
@@ -1720,6 +1754,10 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
     if (stopping()) {
         return stop();
     }
+    if (hash || !version_id.empty() || !repo.empty()) {
+        status = metadata_directory(dir, rel, out);
+        if (status) return status;
+    }
     if (!version_id.empty()) {
         const Got g = get("https://civitai.com/api/v1/model-versions/" + version_id, "Civitai", true, version);
         if (g == Got::Failed) {
@@ -1750,9 +1788,12 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
                            "not_found");
             return 404;
         }
-        // The file's SHA-256, kept while its size and time stay the same.
+        // Moving weights into the PKG can preserve both size and mtime.
+        // Bind the stored hash to the resolved file without saving local paths.
         struct stat st;
-        const auto weights = pkg::read(dir, rel, !t.model).u8string();
+        const auto path = pkg::read(dir, rel, !t.model);
+        const auto weights = path.u8string();
+        const auto origin = sha256_hex(weights);
         if (::stat(weights.c_str(), &st) != 0) {
             out = err_json(std::string("no ") + t.noun() + " " + rel, t.model ? "no_model" : "no_lora");
             return 404;
@@ -1763,8 +1804,19 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
         std::string    sha    = str_of(ps, "sha256");
         const auto     s_it   = ps.find("sha256_size");
         const auto     m_it   = ps.find("sha256_mtime");
-        const bool     cached = sha.size() == 64 && s_it != ps.end() && m_it != ps.end() && s_it->is_number_integer() &&
-                            m_it->is_number_integer() && s_it->get<uint64_t>() == size && m_it->get<int64_t>() == mtime;
+        bool cached = sha.size() == 64 && str_of(ps, "sha256_origin") == origin &&
+                      s_it != ps.end() && m_it != ps.end() && s_it->is_number_integer() &&
+                      m_it->is_number_integer() && s_it->get<uint64_t>() == size && m_it->get<int64_t>() == mtime;
+        if (cached && pkg::inside(weights, !t.model)) {
+            // Different packages can reuse the same mounted name and time.
+            // The inventory may confirm a previously computed digest. Never
+            // use it as a substitute for hashing a new file.
+            const auto title = pkg::root(!t.model).parent_path();
+            const auto key = path.lexically_relative(title).generic_u8string();
+            klein::Inventory inventory;
+            cached = inventory.read(title / "ps5sd-inventory.json") && inventory.covers(title, path) &&
+                     inventory.doc.at("files").at(key).at("sha256") == lower_of(sha);
+        }
         if (!cached) {
             std::string error;
             if (!sha256_file(weights, sha, error, io.cancelled)) {
@@ -1779,6 +1831,7 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
                     p["sha256"]       = sha;
                     p["sha256_size"]  = size;
                     p["sha256_mtime"] = mtime;
+                    p["sha256_origin"] = origin;
                     keep_source(sc);
                 }, error)) {
                 out = err_json(error, "server_error");

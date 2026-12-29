@@ -203,12 +203,17 @@ The server holds one model in memory. A model is a **library entry**:
 
 - a **preset** in `/data/PS5SD/presets/<id>.txt`: the model files, the server options that suit it and
   its default settings;
-- a **checkpoint**: a single `.safetensors`, `.ckpt` or `.gguf` file directly in `/data/PS5SD/models`
-  (its id is the file name).
+- a **checkpoint** directly under the packaged or writable `models` root. Its file name is the ID.
 
-The models and the LoRAs can be on another drive (see [Moving the models and LoRAs](#moving-the-models-and-loras)).
-`/data/PS5SD/models` and `/data/PS5SD/loras` in this document then mean `/mnt/<drive>/PS5SD/models` and
-`/mnt/<drive>/PS5SD/loras`. A preset's relative paths are read from the models folder wherever it is.
+The [packaged library](PKG-LIBRARY.md) is read-only. Relative model and adapter paths
+first resolve under `/app0/models` and `/app0/loras`. If both libraries have the same
+relative name, the list shows the packaged copy once. Pin model paths to `/app0/models/`
+in a preset to prevent fallback if a future package drops a file. With
+`PS5SD_PKG_ONLY=1`, generation requires packaged model components and adapters.
+
+The writable folders default to `/data/PS5SD/models` and `/data/PS5SD/loras`.
+They can [move to another drive](#moving-the-models-and-loras) under
+`/mnt/<drive>/PS5SD/`. Moving them does not move the files installed with the title.
 
 `/data/PS5SD/model.txt` names the active entry. Switching the model writes that file and loads the new
 entry into the running server. Before it loads, the server finishes the job that is running.
@@ -290,13 +295,13 @@ apart, and still silent) or `no ELF loader`. Without it those
 | `GET /ps5sd/v1/app/info` | `{"name": "PS5SD", "version": "1.2.1", "sd_cpp": {"version", "commit"}}` |
 | `GET /ps5sd/v1/app/docs/<name>` | `MODELS.md`, `API.md`, `KLEIN-PERF.md`, `PKG-LIBRARY.md` or `openapi.json` as the title carries them (`text/markdown`, the last `application/json`), for the web UI's Help tab; any other name is a 404 |
 | `GET /ps5sd/v1/app/models` | the library; see below |
-| `GET /ps5sd/v1/app/models/files` | `{"files": [{"path", "bytes", "part", "family", "format"}]}`: every model file in `/data/PS5SD/models` and its subfolders (`path` relative to it), and the tokenizers (`.json` in `tokenizers/`, `part` `tokenizer`), by path. `part`, `family` and `format` as for a model (below). The web UI's Make a preset picks a text encoder and a VAE from these |
+| `GET /ps5sd/v1/app/models/files` | `files` lists both model trees by relative `path`, with `bytes`, `packaged`, `part`, `family` and `format`. The picker includes JSON tokenizers under `tokenizers/` with `part` set to `tokenizer`. |
 | `GET /ps5sd/v1/app/models/active` | load state and selected packaged preset during a reserved chat visit |
 | `POST /ps5sd/v1/app/models/active` | `{"id": "<id>"}`: switch to that entry; the responses are below |
 | `DELETE /ps5sd/v1/app/models/<id>` | delete an entry; see below |
 | `POST /ps5sd/v1/app/fit` | the body of an `img_gen` or `vid_gen` request: will it fit in the GPU memory of the loaded model? The body needs `width` and `height` (`400` without them); `hires` (an object with `enabled` and `scale`), `control_image` or `"control": true` (a guide image, which has limits of its own), `video_frames` (the frame count) and `lora` (`[{"path"}]`, paths in `/data/PS5SD/loras` as `GET /ps5sd/v1/app/loras` lists them) are optional. The answer is `{"verdict", "message", "family", "width", "height", "frames"}`, with `width` and `height` of the largest pass (the hires target). `verdict` is `fits`, `tight` (larger than measured, or than every run since the model loaded: it may run out of memory, and a restart of PS5SD gives the most room) or `too_big` (measured not to fit, or LoRAs that leave too little memory); `message` says it for people. Nothing runs. Only the LoRA case refuses a run too (see "A run whose LoRAs leave too little memory" under sd-server's own API). See [CONSOLE.md](CONSOLE.md#memory-what-fits-and-why-runs-failed-2026-10-22) |
-| `GET /ps5sd/v1/app/loras` | `{"loras": [{"name", "path", "bytes", "family"}]}`: the LoRA files in `/data/PS5SD/loras` and its subfolders; `family` as for a model (below). An entry also has, when they are known, `trigger`, `triggers`, `trigger_mode`, `trigger_count`, `weight`, `base`, `preview`, `preview_nsfw_level`, `info` and `lookup` (see [LoRA info](#lora-info)) |
-| `DELETE /ps5sd/v1/app/loras/<path>` | delete one LoRA file with its info file and preview; the answer is the list as `GET` gives it |
+| `GET /ps5sd/v1/app/loras` | `loras` lists both adapter trees, with `name`, `path`, `bytes`, `packaged` and `family`. Optional fields include `trigger`, `triggers`, `trigger_mode`, `trigger_count`, `weight`, `base`, `preview`, `preview_nsfw_level`, `info` and `lookup`. See [LoRA info](#lora-info). |
+| `DELETE /ps5sd/v1/app/loras/<path>` | Deletes a writable LoRA, info and preview and returns the list. A packaged path returns 409 and preserves any writable copy. |
 | `GET /ps5sd/v1/app/loras/info/<path>` | what is known about a LoRA: see [LoRA info](#lora-info) |
 | `POST /ps5sd/v1/app/loras/info/<path>` | `{"trigger": "pixel art", "triggers": [...], "trigger_mode": "all", "trigger_count": 2, "weight": 0.8, "notes": "...", "description": "..."}`: set any of these in the LoRA's info file |
 | `POST /ps5sd/v1/app/loras/lookup/<path>` | look the LoRA up on Civitai or Hugging Face and fill its info file |
@@ -396,13 +401,19 @@ it is in use, or a switch is running; `404` that there is no such entry.
 
 ### LoRA info
 
+Weights can live entirely in the PKG. Their notes, triggers and previews
+use the same relative folder under writable storage. Reading an entry does
+not create folders. The first valid write or lookup can create missing
+subfolders under an available root. An absent drive stays untouched and
+a write returns 409. No weight file is copied.
+
 A LoRA can have an info file next to it, `<name>.json` (`style/pixel-art-xl.safetensors` has
 `style/pixel-art-xl.json`), and a preview image, `<name>.preview.png`, `.jpeg`, `.jpg` or `.webp`. The info file
 has [AUTOMATIC1111](https://github.com/AUTOMATIC1111/stable-diffusion-webui)'s keys, so a LoRA folder copied
 from A1111 brings its info along, and A1111 reads ours: `description`, `sd version`, `activation text`,
 `preferred weight` (0 means none), `negative text` and `notes`. What the title found out goes under the key
-`ps5sd`: `source` (the link the file was downloaded from), `sha256` (with `sha256_size` and `sha256_mtime`, so
-the file is hashed again only when it changed), `civitai`, `hf`, `images`, `preview`, `preview_nsfw_level`,
+`ps5sd`, including `source` (download link), `sha256` with `sha256_origin`, `sha256_size` and `sha256_mtime`,
+`civitai`, `hf`, `images`, `preview`, `preview_nsfw_level`,
 `looked_up` and `lookup`. Keys the title does not know stay when it writes the file again. An A1111 preview
 (`<name>.png`, `.jpg`, `.jpeg` or `.webp`) counts as a preview too. The info files and previews are not LoRAs,
 models or gallery files, and they are in no list.
@@ -462,8 +473,12 @@ and stops at the first that knows it:
 2. Hugging Face, when `source` is a Hugging Face link: `/api/models/<owner>/<repo>`. `cardData.instance_prompt` is the
    trigger word (one item for a string, one each for a list), `cardData.base_model` the base, the widget's images the images. A repository that needs a token (`401`
    or `403`) or is gone counts as not known.
-3. The file's SHA-256, looked up on Civitai: `/api/v1/model-versions/by-hash/<sha256>`. A large file takes a while to
-   hash (about 100 s for 7 GB on the console); the hash is kept, and a later lookup with the same file size and time does not hash again.
+3. Civitai by SHA-256 at `/api/v1/model-versions/by-hash/<sha256>`. Hashing large files can take a while.
+   Reuse requires the same resolved path, size and modification time. A cached hash without
+   `sha256_origin` is recomputed at the next hash lookup. For a packaged file, the
+   corresponding entry of `ps5sd-inventory.json` must also confirm the size and digest.
+   An absent, invalid or changed entry triggers a new read of the weight file. The inventory
+   never supplies a first lookup's digest. Normal generation does not trigger a catalog lookup.
 
 From a Civitai version the title takes `trainedWords` as the trigger words (one item each; an item with commas stays one phrase), `baseModel` as the base, the
 model's and the version's name, up to 6 images (`/original=true/` in a URL becomes `/width=450/`), and the model's
@@ -485,7 +500,7 @@ version) into the info file and runs the lookup by itself when it is done; a fai
 
 ### Model info
 
-A model file has the same as a LoRA (since 1.8.6): an info file `<name>.json` next to it in `/data/PS5SD/models`, a
+A model uses the same writable metadata layout as a LoRA. It has `<name>.json` under the writable model folder, a
 preview `<name>.preview.<ext>`, and the same routes under `models/`:
 
 - `GET`, `POST /ps5sd/v1/app/models/info/<path>`: as [LoRA info](#lora-info). `<path>` is the entry's `model_path`
@@ -600,6 +615,8 @@ says so, for example "Not enough space on the console: it needs 7.3 GB, 5.1 GB a
   refused (409) only when both drives are gone.
 
 #### Moving the models and LoRAs
+
+This operation affects the writable library only. Packaged weights under `/app0` stay in place.
 
 `POST storage/move` moves both folders, with every file in them (presets, upscalers, embeddings and the
 gallery stay on the console). With `what` it moves one of them: `["loras"]` for the LoRAs, `["models"]` for
@@ -1082,7 +1099,8 @@ These differ from A1111:
 - In standby the routes that need a model answer `503` with the code `standby` (see [Standby](#standby-no-model)).
 - LoRAs go in a `lora` field, `[{"path": "<path as /sdapi/v1/loras lists it>", "multiplier": 1.0}]`,
   not as `<lora:name:1>` in the prompt: sd-server leaves such tags out. `POST /sdcpp/v1/img_gen` takes
-  the same field. A path that is not in `/data/PS5SD/loras` fails the request.
+  the same field. Use the server's relative adapter path. Packaged files have priority.
+  An unresolved path fails the request. A reserved chat visit takes its LoRAs from the selected preset.
 
 ```sh
 curl http://<console>:7860/sdapi/v1/txt2img -d '{"prompt": "a lighthouse at dusk", "steps": 16, "cfg_scale": 1, "width": 1024, "height": 1024}'

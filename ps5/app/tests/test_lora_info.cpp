@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "lora_info.hpp"
 #include "download_core.hpp"
+#include "package_files.hpp"
 
 #include <unistd.h>
 
@@ -1054,6 +1055,101 @@ void test_catalog_links() {
     check(files > 10, "the catalog has files");
 }
 
+// Use a clean writable root, as on first launch after installing an
+// all-in-one PKG. All remote responses, including the preview, are fake.
+void test_packaged_info(const fs::path & root) {
+    const auto previous = fs::current_path();
+    fs::current_path(root);
+    const auto models = pkg::root(), loras = pkg::root(true);
+    const std::string net = "diffusion_models/klein/base.safetensors", style = "sub/portrait.safetensors";
+    put(models / net, "model");
+    put(loras / style, "style");
+    fs::create_directories("data/models");
+    fs::create_directories("data/loras");
+    std::string out;
+    eq(model_info_get("data/models", net, "", out), 200, "model metadata without writable copy");
+    eq(lora_info_get("data/loras", style, out), 200, "LoRA metadata without writable copy");
+    eq(lora_info_post("data/loras", style, "{", out), 400, "invalid body");
+    eq(model_info_post("data/models", net, "", "{}", out), 200, "empty update");
+    check(fs::is_empty("data/models") && fs::is_empty("data/loras"), "reads and invalid writes create nothing");
+    eq(model_info_post("data/models", net, "", R"({"notes":"keep me"})", out), 200, "first notes on a packaged model");
+    eq(lora_info_post("data/loras", style, R"({"trigger":"portrait"})", out), 200, "first trigger on packaged LoRA");
+    eq(model_info_get("data/models", net, "", out), 200, "read notes");
+    eq(Json::parse(out).value("notes", ""), "keep me", "model notes persisted");
+    check(fs::is_regular_file("data/loras/sub/portrait.json"), "LoRA sidecar written in the matching subfolder");
+    check(!fs::exists("data/models/" + net) && !fs::exists("data/loras/" + style), "no writable weight copy");
+    check(!fs::exists(models / "diffusion_models/klein/base.json") && !fs::exists(loras / "sub/portrait.json"),
+          "metadata never goes into the package");
+
+    // A lookup can be the first write. The preview is saved before the final info.
+    const std::string rel = "more/first.safetensors";
+    put(loras / rel, "first");
+    Fake net_io;
+    net_io.text[kByHash + sha256_hex("first")] = {200, kVersion};
+    net_io.images[kThumb0] = {"image/jpeg", "sample"};
+    eq(lora_lookup("data/loras", rel, net_io.io(), out), 200, "first lookup in a nested package directory");
+    eq(slurp("data/loras/more/first.preview.jpeg"), "sample", "preview saved on writable storage");
+    eq(slurp(loras / rel), "first", "packaged file unchanged");
+    Fake stopped;
+    stopped.stop = true;
+    eq(lora_lookup("gone", rel, stopped.io(), out), 503, "cancellation before a lookup");
+    eq(lora_info_post("gone", style, R"({"notes":"x"})", out), 409, "missing storage stays offline");
+    Fake offline;
+    eq(lora_lookup("gone", rel, offline.io(), out), 409, "missing drive before lookup");
+    check(offline.asked.empty() && !fs::exists("gone"), "no network or drive creation for absent storage");
+    put("blocked/sub", "untouched");
+    check(lora_info_post("blocked", style, R"({"notes":"x"})", out) >= 400 && slurp("blocked/sub") == "untouched",
+          "a file cannot become a directory");
+
+    // Equal names, lengths and timestamps are common after repacking.
+    const std::string same = "same.safetensors";
+    const auto writable = fs::path("data/loras") / same;
+    put(writable, "disk");
+    Fake before;
+    eq(lora_lookup("data/loras", same, before.io(), out), 404, "external lookup");
+    eq(before.count(kByHash + sha256_hex("disk")), 1, "external file hashed");
+    put(loras / same, "pack");
+    fs::last_write_time(loras / same, fs::last_write_time(writable));
+    Fake after;
+    eq(lora_lookup("data/loras", same, after.io(), out), 404, "package lookup");
+    eq(after.count(kByHash + sha256_hex("pack")), 1, "do not reuse a writable copy's hash for a PKG file");
+    // A replacement PKG can also keep the exact mounted name and timestamp.
+    // Reuse a previous digest only when it agrees with the sealed library.
+    const auto index = loras.parent_path() / "ps5sd-inventory.json";
+    const auto seal = [&](const std::string & bytes) {
+        auto sha = sha256_hex(bytes);
+        for (auto & c : sha) if (c >= 'A' && c <= 'F') c = char(c - 'A' + 'a');
+        Json doc = {{"schema", 1}};
+        doc["files"]["loras/" + same] = {{"bytes", bytes.size()}, {"sha256", sha}};
+        put(index, doc.dump());
+    };
+    const auto by_hash = [&](const std::string & expected) {
+        int calls = 0;
+        Fake request;
+        auto io = request.io();
+        io.cancelled = [&] { ++calls; return false; };
+        eq(lora_lookup("data/loras", same, io, out), 404, "look up the currently mounted file");
+        eq(request.count(kByHash + sha256_hex(expected)), 1, "lookup uses current bytes");
+        return calls;
+    };
+    seal("pack");
+    const int cached = by_hash("pack");
+    put(loras / same, "next");
+    fs::last_write_time(loras / same, fs::last_write_time(writable));
+    seal("next");
+    check(by_hash("next") > cached, "a changed seal triggers the hash reader");
+    eq(by_hash("next"), cached, "a matching seal reuses the saved hash");
+    put(index, "{}");
+    put(loras / same, "last");
+    fs::last_write_time(loras / same, fs::last_write_time(writable));
+    check(by_hash("last") > cached, "an unconfirmed seal cannot validate a cached hash");
+    fs::remove(loras / same);
+    Fake again;
+    eq(lora_lookup("data/loras", same, again.io(), out), 404, "external lookup after package change");
+    eq(again.count(kByHash + sha256_hex("disk")), 1, "do not reuse the PKG hash for the writable file");
+    fs::current_path(previous);
+}
+
 }  // namespace
 
 int main() {
@@ -1074,6 +1170,7 @@ int main() {
     test_meta();
     test_markdown();
     test_model_routes(root);
+    test_packaged_info(root);
     test_catalog_links();
     test_tokens(root);
     fs::remove_all(root);

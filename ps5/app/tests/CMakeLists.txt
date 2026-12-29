@@ -35,6 +35,7 @@ add_test(NAME models COMMAND test_models)
 # A LoRA's info file and preview, the lookup on Civitai and Hugging Face (against fakes), HTML to text, SHA-256.
 add_executable(test_lora_info test_lora_info.cpp ../lora_info.cpp ../download_core.cpp)
 target_include_directories(test_lora_info PRIVATE .. "${SD_DIR}/thirdparty")
+target_compile_definitions(test_lora_info PRIVATE PS5SD_TEST_APP0="pkg-test")
 add_test(NAME lora_info COMMAND test_lora_info)
 
 # The network a model or LoRA is for, from its tensors (net_family.hpp).
