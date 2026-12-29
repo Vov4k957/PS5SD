@@ -63,6 +63,14 @@ void test_klein_components() {
     check(klein_part_of(net) == KleinPart::none, "wrong conditioning width");
     auto text = klein_fixtures::text();
     check(klein_part_of(text) == KleinPart::llm, "8B Q8_0 encoder");
+    for (auto rows : {151643, 248320}) {
+        text.front().shape[0] = rows;
+        check(klein_part_of(text) == KleinPart::none, "missing pad token or Qwen3.5 vocabulary");
+    }
+    text.front().shape[0] = 151936;
+    text.push_back({"blk.0.ssm_conv1d.weight", {8192, 4}, "F32"});
+    check(klein_part_of(text) == KleinPart::none, "recurrent layer in a Klein encoder");
+    text.pop_back();
     text.front().dtype = "Q4_K";
     check(klein_part_of(text) == KleinPart::none, "different embedding precision");
     text.front().dtype = "Q8_0";

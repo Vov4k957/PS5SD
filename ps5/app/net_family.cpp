@@ -460,6 +460,16 @@ struct ComponentHeader {
     bool flux2_decoder = false;
 };
 
+// The last row used for padding is 151643. Qwen3.5 has the same width
+// but a different vocabulary and recurrent layers.
+static bool klein_embedding(const std::vector<int64_t> & shape) {
+    return shape.size() == 2 && shape[0] > 151643 && shape[0] != 248320 && shape[1] == 4096;
+}
+
+static bool recurrent_layer(const std::string & key) {
+    return ends(key, ".ssm.conv1d") || ends(key, ".linear.attn.conv1d");
+}
+
 // The header cache already knows the family. Do not classify all tensor
 // names a second time just to decide whether this is a standalone part.
 static std::string classify_part(const std::vector<NetTensor> & tensors, bool net, ComponentHeader * header = nullptr) {
@@ -476,15 +486,12 @@ static std::string classify_part(const std::vector<NetTensor> & tensors, bool ne
             const bool image = k == "img.in" || k == "x.embedder";
             const bool text = k == "txt.in" || k == "context.embedder";
             const bool encoder = ends(k, "encoder.conv.out"), decoder = ends(k, "decoder.conv.in");
-            // Qwen3.5-9B also embeds 4096 values. Its recurrent blocks
-            // cannot be loaded by Klein's Qwen3 text encoder.
-            const bool recurrent = ends(k, ".ssm.conv1d") || ends(k, ".linear.attn.conv1d");
+            const bool recurrent = recurrent_layer(k);
             if (recurrent) header->recurrent = true;
             if (table && dims.size() == 2 && dims[0] == 248320 && dims[1] == 4096) header->qwen35_table = true;
             if (decoder && dims.size() == 4 && dims[1] == 32) header->flux2_decoder = true;
             if (table || image || text || encoder || decoder) header->primary = true;
-            // The Klein tokenizer uses token 151643 for padding.
-            if (recurrent || header->qwen35_table || (table && (dims.size() != 2 || dims[0] <= 151643 || dims[1] != 4096)) ||
+            if (recurrent || (table && !klein_embedding(dims)) ||
                 (image && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 128)) ||
                 (text && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 12288)) ||
                 (encoder && (dims.size() != 4 || dims[0] != 64)) ||
@@ -639,8 +646,9 @@ static KleinPart klein_layout(const std::vector<NetTensor> & tensors, bool refer
             if ((part == "linear1" || part == "attn.to.qkv.mlp.proj") &&
                 matrix(36864, 4096) && bf16) single.set(i);
         }
+        if (recurrent_layer(k)) return KleinPart::none;
         if (k == "token.embd" || k == "model.embed.tokens") {
-            table = dims.size() == 2 && dims[0] > 100000 && dims[1] == 4096 && q8;
+            table = klein_embedding(dims) && q8;
         }
         for (const char * prefix : { "blk.", "model.layers." }) {
             const int i = index_after(k, prefix);

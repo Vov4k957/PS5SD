@@ -10,12 +10,23 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from urllib.parse import unquote
 
 NAME = "ps5sd-inventory.json"
 
 
 ROLES = ("diffusion", "llm", "vae")
 LIMIT = 2 << 20
+
+# Kept in sync with is_model_path_option() by test_pkg_inventory.py.
+MODEL_OPTIONS = frozenset("""
+    -m --model --diffusion-model --high-noise-diffusion-model --vae --taesd --tae
+    --clip_l --clip_g --clip_vision --t5xxl --llm --llm_vision --control-net
+    --upscale-model --photo-maker --audio-vae --tokenizer --qwen2vl --qwen2vl_vision
+    --uncond-diffusion-model --audio-encoder --embeddings-connectors --ip-adapter
+    --motion-module --pulid-weights --ad-model
+""".split())
+DIRECTORIES = {"--lora-model-dir": "loras", "--hires-upscalers-dir": "models", "--embd-dir": "models"}
 
 
 def linked(path):
@@ -188,8 +199,10 @@ def validate_layout(stream, total, role):
             found.add("image")
         if key in ("txt.in", "context.embedder") and shape == (4096, 12288) and dtype == "BF16":
             found.add("context")
+        if key.endswith((".ssm.conv1d", ".linear.attn.conv1d")):
+            raise ValueError("the Klein encoder cannot use recurrent layers")
         if key in ("token.embd", "model.embed.tokens") and len(shape) == 2 and \
-                shape[0] > 100000 and shape[1] == 4096 and dtype == "Q8_0":
+                shape[0] > 151643 and shape[0] != 248320 and shape[1] == 4096 and dtype == "Q8_0":
             found.add("table")
         if len(shape) == 4 and shape[2:] == (3, 3) and dtype in ("F16", "F32", "BF16"):
             if key.endswith("encoder.conv.out") and shape[0] == 64 and shape[1] > 0:
@@ -234,6 +247,100 @@ def validate_layout(stream, total, role):
         raise ValueError("expected a 32-channel FLUX.2 VAE")
 
 
+def plain_name(name):
+    return (isinstance(name, str) and name and name.strip() == name and name[0] not in "-#"
+            and not any(c in name for c in "\\:") and not any(ord(c) < 32 or ord(c) == 127 for c in name)
+            and all(part not in ("", ".", "..") and not part.endswith((" ", ".")) for part in name.split("/")))
+
+
+def enabled_loras(value):
+    """Match the web UI's encoded name:strength pairs. A zero strength is off."""
+    if len(value) > 2000 or not re.fullmatch(r"[a-zA-Z0-9._+:\-,/%]+", value):
+        raise ValueError("invalid LoRA defaults")
+    seen = set()
+    for pair in value.split(","):
+        raw, _, scale = pair.rpartition(":")
+        if not raw or not re.fullmatch(r"[0-9.+eE-]+", scale):
+            raise ValueError("invalid LoRA multiplier")
+        amount = float(scale)
+        # Match the title's strtof range checks. Do not silently disable
+        # an adapter when a nonzero decimal underflows to zero.
+        if not amount and not re.search(r"[1-9]", scale.lower().partition("e")[0]):
+            continue
+        if not 1.17549435e-38 <= abs(amount) <= 3.4028235e38:
+            raise ValueError("LoRA multiplier outside float32 range")
+        if re.search(r"%(?![0-9a-fA-F]{2})", raw):
+            raise ValueError("invalid percent encoding in LoRA path")
+        name = unquote(raw, errors="strict")
+        if (not plain_name(name) or name in seen or
+                not name.lower().endswith((".gguf", ".safetensors", ".ckpt", ".sft"))):
+            raise ValueError(f"invalid or repeated LoRA {name}")
+        seen.add(name)
+        yield "loras/" + name
+
+
+def preset_paths(text):
+    """Only inspect the paths a preset declares. Never run preset arguments."""
+    args, adapters = [], []
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith("#"):
+            key, _, value = line[1:].partition(":")
+            if key.strip().lower() == "defaults":
+                adapters = [w[6:] for w in value.split() if w.startswith("loras=")]
+        elif line:
+            args.append(line)
+    found = False
+    lines = iter(args)
+    for line in lines:
+        flag, eq, value = line.partition("=")
+        if flag not in MODEL_OPTIONS and flag not in DIRECTORIES:
+            continue
+        if not eq:
+            value = next(lines, "")
+        if flag in DIRECTORIES:
+            base = "/app0/" + DIRECTORIES[flag]
+            if value != base and not (value.startswith(base + "/") and plain_name(value[len(base) + 1:])):
+                raise ValueError(f"{flag} must stay under {base}")
+            continue
+        name = value.removeprefix("/app0/models/")
+        if not plain_name(name):
+            raise ValueError(f"missing or external path for {flag}")
+        found |= flag in ("-m", "--model", "--diffusion-model")
+        yield "models/" + name
+    if not found:
+        raise ValueError("preset has no main model")
+    if len(adapters) > 1:
+        raise ValueError("repeated LoRA list")
+    if adapters:
+        yield from enabled_loras(adapters[0])
+
+
+def check_presets(root, presets, files):
+    # Match the exact on-disc case even on a case-insensitive staging PC.
+    available = {p.relative_to(root).as_posix(): p for p in files}
+    needed = set()
+    for preset in presets:
+        if linked(preset) or not preset.is_file() or preset.stat().st_size > LIMIT:
+            raise ValueError(f"invalid preset {preset.name}")
+        paths = set(preset_paths(preset.read_text(encoding="utf-8")))
+        for key in sorted(paths):
+            if key.endswith(".safetensors.index.json") and key in available:
+                index = available[key]
+                if index.stat().st_size > LIMIT:
+                    raise ValueError(f"oversized shard index {key}")
+                doc = json.loads(index.read_bytes())
+                mapping = doc.get("weight_map") if isinstance(doc, dict) else None
+                if not isinstance(mapping, dict) or not mapping or not all(plain_name(s) for s in mapping.values()):
+                    raise ValueError(f"invalid shard index {key}")
+                paths.update(key.rpartition("/")[0] + "/" + s for s in set(mapping.values()))
+        missing = sorted(key for key in paths if key not in available or not available[key].stat().st_size)
+        if missing:
+            raise ValueError(f"{preset.name} needs " + ", ".join(missing))
+        needed.update(paths)
+    return needed
+
+
 def bound_components(root, names):
     """Use model-relative POSIX names in the title, even when sealing on Windows."""
     if not isinstance(names, dict) or set(names) != set(ROLES):
@@ -242,10 +349,7 @@ def bound_components(root, names):
     paths = set()
     for role in ROLES:
         name = names[role]
-        if (not isinstance(name, str) or not name or name.strip() != name or
-                name[0] in "-#" or any(c in name for c in "\\:") or
-                any(ord(c) < 32 or ord(c) == 127 for c in name) or
-                any(part in ("", ".", "..") or part.endswith((" ", ".")) for part in name.split("/"))):
+        if not plain_name(name):
             raise ValueError(f"{role} must be a plain relative path below models/ using /")
         file = root / "models" / name
         if name.casefold() in paths:
@@ -314,8 +418,10 @@ def snapshot(root):
     return seen
 
 
-def inventory(root, klein=None):
+def inventory(root, klein=None, presets=()):
     files = snapshot(root)
+    if presets:
+        check_presets(root, presets, files)
     if klein is not None:
         klein = bound_components(root, klein)
     data = {p.relative_to(root).as_posix(): record(p, expected) for p, expected in files.items()}
@@ -349,6 +455,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("title", type=Path)
     parser.add_argument("--seal", action="store_true", help="write the inventory (default verifies it)")
+    parser.add_argument("--preset", action="append", default=[], type=Path, metavar="FILE",
+                        help="also check a preset and its enabled LoRAs (repeat for more presets)")
+    parser.add_argument("--check-presets-only", action="store_true",
+                        help="check declared files without a title binary, hashing or writing an inventory")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--klein-9b", nargs=3, metavar=("BF16", "Q8_0", "VAE"),
                        help="bind a distilled FLUX.2 Klein 9B preset to three paths relative to models/")
@@ -356,8 +466,19 @@ def main():
     args = parser.parse_args()
     if args.no_klein_preset and not args.seal:
         parser.error("--no-klein-preset requires --seal")
+    if args.check_presets_only and (not args.preset or args.seal or args.klein_9b):
+        parser.error("--check-presets-only needs --preset and cannot seal or bind a title")
     try:
         root = args.title.resolve(strict=True)
+        if args.check_presets_only:
+            files = list(library_files(root / "models"))
+            if (root / "loras").exists():
+                files.extend(library_files(root / "loras"))
+            used = check_presets(root, args.preset, files)
+            plural = "" if len(args.preset) == 1 else "s"
+            print(f"{len(args.preset)} preset{plural}, {len(used)} distinct files, "
+                  f"{sum((root / key).stat().st_size for key in used)} bytes")
+            return
         file = root / NAME
         if file.is_symlink() or (file.exists() and (linked(file) or not file.is_file())):
             raise ValueError("linked or invalid inventory")
@@ -367,7 +488,7 @@ def main():
             klein = dict(zip(ROLES, args.klein_9b))
         else:
             klein = None if args.no_klein_preset else existing_binding(file)
-        doc = inventory(root, klein)
+        doc = inventory(root, klein, args.preset)
         encoded = (json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         if len(encoded) > LIMIT:
             raise ValueError("inventory exceeds two MiB")

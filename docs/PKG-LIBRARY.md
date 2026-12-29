@@ -4,9 +4,52 @@ Place main checkpoints or diffusion weights in models/ beside eboot.bin, encoder
 
 The Installed list merges top-level standalone files and presets. The component picker scans both model trees recursively. Create a preset for a separate diffusion network and check compatibility of its components. Custom names are allowed. A preset names each component by its actual relative path, so edit that path after a rename. Known catalog sets with matching paths and sizes can supply a missing catalog preset on startup.
 
-The web UI marks bundled weights with PKG. For identical relative names the bundled copy wins. Use a distinct name for a new download. With console storage selected, downloads and uploads stay in /data/PS5SD/models and /data/PS5SD/loras. Presets and metadata are writable outside the title. Explicit storage settings and absolute preset paths are preserved.
+The Installed list marks a complete preset with **PKG**. **Partial PKG**
+means the main file is in the title but another declared file or enabled
+adapter could not be confirmed there. This includes missing or empty
+files. The components view labels individual files. A label does not
+guarantee that the architecture is compatible or will fit in memory.
+
+For identical relative names the bundled copy wins. Use a distinct name
+for a new download. With console storage selected, downloads and uploads
+stay in /data/PS5SD/models and /data/PS5SD/loras. Presets and metadata are
+writable outside the title. Explicit storage settings and absolute preset
+paths are preserved.
 
 The server resolves packaged and external adapters by relative path. The APR reader accepts packaged adapters via the same eligible tensor loading path as model files. Inspect APRLOAD in app.log to confirm use for a particular adapter.
+
+## Check a library before packaging
+
+Keep the network, every encoder, any external tokenizer, VAE and enabled
+LoRAs in the same title. A matching VAE can be shared by multiple presets.
+For example, Klein 9B uses a Qwen3 8B text encoder. MOSS-Image uses
+Qwen3.5 9B and its own tokenizer. They can share one FLUX.2 VAE.
+Keep different encoder files under distinct paths. Store a separate
+tokenizer under `models/tokenizers/` and reference it with `--tokenizer`.
+Keep adapter paths relative to `loras/`.
+
+To check an unpacked directory before building a title, pass each
+writable preset explicitly. Presets may use relative model names or
+absolute `/app0/models/` paths. The latter pin the packaged files.
+Both a model option followed by its value on the next line and
+`--llm=/app0/models/text_encoders/encoder.gguf` are supported. The title
+also accepts `--params-backend=diffusion=disk` as a single line.
+
+~~~sh
+python3 scripts/pkg-inventory.py path/to/PPSA99576 --check-presets-only --preset path/to/klein.txt --preset path/to/moss.txt
+~~~
+
+This read-only check needs no executable. It checks declared paths,
+exact case, nonzero sizes, enabled adapters and shards named by a
+safetensors index. The total counts a shared file once. It does not hash
+weights, infer omitted options, validate model contents or write an
+inventory. It cannot tell whether a preset will work in chat.
+
+The same repeatable `--preset` option works when sealing or verifying the
+final tree. A missing component stops the seal before it can replace the
+inventory. It stores file identities. Pass the presets again after
+editing their settings or paths. For the standard Klein layout,
+use the explicit binding below to check its architecture as well.
 
 ## Bundled FLUX.2 Klein 9B BF16
 

@@ -7,6 +7,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import sys
 import tempfile
@@ -87,6 +88,15 @@ class Layout(unittest.TestCase):
                 with self.subTest(role=role), self.assertRaises(ValueError):
                     pkg.validate_layout(io.BytesIO(data), len(data) + payload, role)
 
+    def test_klein_encoder_needs_padding_and_no_recurrent_blocks(self):
+        llm = components()["llm"]
+        for tensors in ([(llm[0][0], (151643, 4096), "Q8_0")] + llm[1:],
+                        [(llm[0][0], (248320, 4096), "Q8_0")] + llm[1:],
+                        llm + [("blk.0.ssm_conv1d.weight", (8192, 4), "F32")]):
+            data, payload = header(tensors, True)
+            with self.subTest(rows=tensors[0][1][0]), self.assertRaises(ValueError):
+                pkg.validate_layout(io.BytesIO(data), len(data) + payload, "llm")
+
     def test_corrupt_array_and_offsets(self):
         broken = struct.pack("<4sIQQQ1sIIQ", b"GGUF", 3, 1, 1, 1, b"x", 9, 4, 1 << 62)
         with self.assertRaises(ValueError):
@@ -165,6 +175,71 @@ class Inventory(unittest.TestCase):
         with self.assertRaises(SystemExit) as failure:
             self.command(*args)
         self.assertEqual(failure.exception.code, 2)
+
+    def preset(self, name="portrait", *, extra="", defaults="", model=None):
+        target = self.root / (name + ".txt")
+        paths = [model or self.names[0], self.names[1], "/app0/models/" + self.names[2]]
+        target.write_text(f"# defaults: steps=4 {defaults}\n--diffusion-model\n{paths[0]}\n"
+                          f"--llm={paths[1]}\n--vae\n{paths[2]}\n{extra}", encoding="utf-8")
+        return str(target)
+
+    def test_check_without_a_binary_or_hashing_full_weights(self):
+        (self.root / "eboot.bin").unlink()
+        (self.models / "tokenizers").mkdir()
+        (self.models / "tokenizers/text.json").write_bytes(b"{}")
+        (self.root / "loras/my style.safetensors").write_bytes(b"fixture")
+        one = self.preset(defaults="loras=my%20style.safetensors:1,unused.safetensors:0")
+        two = self.preset("moss", extra="--tokenizer\ntokenizers/text.json\n")
+        with mock.patch.object(pkg, "record", side_effect=AssertionError("unexpected full hash")):
+            self.command("--check-presets-only", "--preset", one, "--preset", two)
+        self.assertFalse(self.file.exists())
+        self.rejected("--check-presets-only")
+        self.rejected("--check-presets-only", "--seal", "--preset", one)
+
+    def test_presets_are_checked_before_writing_an_inventory(self):
+        self.command("--seal", "--preset", self.preset())
+        original = self.file.read_bytes()
+        self.command("--preset", self.preset())
+        for arg in ("--tokenizer\ntokenizers/missing.json", "--vae=", "--llm\n--vae",
+                    "--clip_l\n/data/PS5SD/models/extra.gguf", "--lora-model-dir\n/data/PS5SD/loras"):
+            with self.subTest(arg=arg):
+                self.rejected("--seal", "--preset", self.preset(extra=arg))
+                self.assertEqual(self.file.read_bytes(), original)
+        self.assertNotIn(b"portrait", original)
+
+    def test_preset_paths_match_title_case_and_cannot_escape(self):
+        for name in (self.names[0].upper(), "../eboot.bin", "a/../eboot.bin", "C:/outside", "a\\b", "README.txt",
+                     "/app0/loras/README.txt", "a//b", "https://example.invalid/x", "empty.gguf"):
+            with self.subTest(name=name):
+                (self.models / "empty.gguf").touch()
+                self.rejected("--check-presets-only", "--preset", self.preset(model=name))
+
+    def test_missing_bad_or_duplicate_enabled_adapter(self):
+        (self.root / "loras/good.safetensors").write_bytes(b"fixture")
+        for rule in ("gone.safetensors:1", "good.safetensors:nan", "good.safetensors:1,good.safetensors:2",
+                     "..%2fmodels%2ffile.safetensors:1", "%ff:1", "bad%2:1", "good.safetensors",
+                     "good.safetensors:1e40", "good.safetensors:1e-40", "gone.safetensors:1e-400",
+                     "good.safetensors:0.5 loras=good.safetensors:0.25"):
+            with self.subTest(rule=rule):
+                self.rejected("--check-presets-only", "--preset", self.preset(defaults="loras=" + rule))
+
+    def test_index_requires_all_its_shards_inside_the_package(self):
+        index = self.models / "split/model.safetensors.index.json"
+        index.parent.mkdir()
+        target = self.preset(model="split/" + index.name)
+        args = ["--check-presets-only", "--preset", target]
+        index.write_text(json.dumps({"weight_map": {"a": "one.safetensors", "b": "one.safetensors"}}))
+        self.rejected(*args)
+        (index.parent / "one.safetensors").write_bytes(b"fixture")
+        self.command(*args)
+        for bad in ("{}", '{"weight_map":{}}', '{"weight_map":{"a":"../' + self.names[0] + '"}}'):
+            index.write_text(bad)
+            self.rejected(*args)
+
+    def test_preset_model_flags_match_the_title(self):
+        source = (path.parents[1] / "ps5/app/models.cpp").read_text(encoding="utf-8")
+        block = source.split("bool is_model_path_option(", 1)[1].split("};", 1)[0]
+        self.assertEqual(set(pkg.MODEL_OPTIONS), set(re.findall(r'"(-[a-z0-9_-]+)"', block)))
 
     def test_explicit_binding_retained_and_explicitly_removed(self):
         self.command("--seal")
