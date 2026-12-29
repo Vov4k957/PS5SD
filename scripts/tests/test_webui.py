@@ -25,6 +25,15 @@ def offline_handler():
 
 
 class WebUI(unittest.TestCase):
+    def test_preset_paths_match_mounted_and_writable_files(self):
+        models = offline_handler().models
+        p = {"id": "test"}
+        text = ("--diffusion-model=net.safetensors\n--llm\n/app0/models/text/llm.gguf\n"
+                "--tokenizer=tokenizers/test.json\n--vae\n/data/PS5SD/models/vae/first.safetensors")
+        self.assertTrue(models._parse(p, text))
+        self.assertEqual(p["files"], ["net.safetensors", "text/llm.gguf", "tokenizers/test.json",
+                                      "vae/first.safetensors"])
+
     def test_cancelled_image_stays_cancelled(self):
         generate = runpy.run_path(str(SCRIPT))["MockGenerate"]()
         with mock.patch("time.time", return_value=100) as clock:

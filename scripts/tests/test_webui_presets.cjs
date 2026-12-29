@@ -65,3 +65,17 @@ test('the same MOSS file may reuse its own settings, other families keep their u
   assert.match(klein.text, /--llm\ncustom\.gguf/);
   assert.doesNotMatch(klein.text, /--params-backend/);
 });
+
+test('show complete, partial and legacy package status for each preset', () => {
+  const ui = {}, defaults = { steps: 4 };
+  const models = path.join(__dirname, '../../ps5/webui/src/js/13-models.js');
+  vm.runInNewContext(fs.readFileSync(models, 'utf8'), ui);
+  assert.equal(ui.packageLabel({ packaged: true, all_packaged: true }), 'PKG');
+  assert.equal(ui.packageLabel({ packaged: true, all_packaged: false }), 'Partial PKG');
+  assert.equal(ui.packageLabel({ packaged: false, all_packaged: false }), '');
+  assert.equal(ui.packageLabel({ packaged: true }), 'PKG');
+  assert.equal(ui.packageLabel({}), '');
+  assert.equal(ui.presetMeta({ packaged: true, all_packaged: false, defaults }), 'Partial PKG · 4 steps');
+  assert.equal(ui.presetMeta({ packaged: false, defaults }), '4 steps');
+  assert.equal(ui.presetMeta({}), 'No settings of its own');
+});

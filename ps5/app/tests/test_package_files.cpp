@@ -312,7 +312,11 @@ void test_packaged_klein() {
     reject_components("--diffusion-model\nonly-adapter.safetensors\n" + llm_line + vae_line);
 
     std::ofstream(pkg::root() / vae, std::ios::binary).close();
-    reject_components(text);
+    // An empty weight fails the package check before a row is offered.
+    std::ofstream(custom) << text;
+    assert(!chat_load_preset(lib, variant, current));
+    assert(!chat_load_preset(lib, variant, current, variant));
+    assert(json::parse(active_model_json(lib, variant, "", false, true, visit)).at("models").empty());
     tensor_header(pkg::root() / vae, klein_fixtures::vae());
     std::ofstream(custom) << text;
     ModelEntry v;
@@ -450,6 +454,71 @@ void test_moss_preset() {
     }
     assert(found);
 }
+
+void test_package_status() {
+    using namespace ps5sd;
+    const auto previous = fs::current_path();
+    fs::create_directories("package-status");
+    fs::current_path("package-status");
+    const ModelLibrary lib{"data/models", "data/presets"};
+    const auto put = [](const fs::path& file) {
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << "fixture";
+    };
+    fs::create_directories(lib.presets_dir);
+    for (const auto* path : {"net.safetensors", "llm.gguf", "vae/ae.safetensors", "tokenizers/text.json"})
+        put(pkg::root() / path);
+    put(pkg::root(true) / "folder/my style.safetensors");
+    put("data/models/local.gguf");
+    put("data/models/local.json");
+    put("data/loras/extra.safetensors");
+    put(pkg::root() / "empty.gguf");
+    std::ofstream(pkg::root() / "empty.gguf").close();
+
+    const std::string net = "--diffusion-model\nnet.safetensors\n";
+    const std::string enc = "--llm\nllm.gguf\n";
+    const std::string tok = "--tokenizer\ntokenizers/text.json\n";
+    const std::string vae = "--vae\nvae/ae.safetensors\n";
+    auto verify = [&](const std::string& text, bool installed, bool complete, bool primary = true) {
+        std::ofstream(fs::path(lib.presets_dir) / "split.txt") << text;
+        const auto entries = json::parse(models_json(lib, "", "", false)).at("models");
+        for (const auto& row : entries) {
+            if (row.at("id") != "split") continue;
+            assert(row.at("packaged") == primary);  // the primary file alone
+            assert(row.at("installed") == installed);
+            assert(row.contains("all_packaged") && row.at("all_packaged") == complete);
+            return;
+        }
+        assert(false && "missing split preset");
+    };
+    verify(net + enc + tok + vae, true, true);
+    verify(enc + tok + vae, true, false, false);  // an encoder alone is not the main file
+    const auto joined = "--diffusion-model=net.safetensors\n--llm=llm.gguf\n"
+                        "--tokenizer=tokenizers/text.json\n--vae=vae/ae.safetensors\n";
+    const auto compact = lib.parse_preset("joined", joined);
+    assert(compact.args == lib.parse_preset("lines", net + enc + tok + vae).args);
+    assert(compact.files.size() == 4 && compact.missing.empty());
+    verify(joined, true, true);
+    const auto combined = lib.parse_preset("joined", std::string(joined) +
+        "--lora-model-dir=pkg-test/loras\n--embd-dir=pkg-test/models/embeddings\n"
+        "--hires-upscalers-dir=pkg-test/models/upscalers\n--params-backend=diffusion=disk\n");
+    const auto lines = lib.parse_preset("lines", net + enc + tok + vae +
+        "--lora-model-dir\npkg-test/loras\n--embd-dir\npkg-test/models/embeddings\n"
+        "--hires-upscalers-dir\npkg-test/models/upscalers\n--params-backend\ndiffusion=disk\n");
+    assert(combined.args == lines.args && combined.files == compact.files);
+    assert(package_error(combined.args).empty());
+    verify(net + enc + "--tokenizer=\n" + vae, false, false);
+    verify(net + "--llm\nlocal.gguf\n" + tok + vae, true, false);
+    verify(net + enc + "--tokenizer\nlocal.json\n" + vae, true, false);
+    verify(net + enc + tok + "--vae\nmissing.safetensors\n", false, false);
+    verify(net + "--llm\nempty.gguf\n" + tok + vae, true, false);
+    verify(net + enc + tok + vae + "# defaults: loras=folder/my%20style.safetensors:1\n", true, true);
+    verify(net + enc + tok + vae + "# defaults: loras=extra.safetensors:1\n", true, false);
+    verify(net + enc + tok + vae + "# defaults: loras=extra.safetensors:0\n", true, true);
+    verify(net + enc + tok + vae + "--lora-model-dir\ndata/loras\n", true, false);
+    assert(!package_error({"-m", (pkg::root() / "empty.gguf").u8string()}).empty());
+    fs::current_path(previous);
+}
 }  // namespace
 
 int main() {
@@ -459,6 +528,7 @@ int main() {
     assert(pkg::root() == "pkg-test/models");
     test_packaged_klein();
     test_moss_preset();
+    test_package_status();
     // Count only this overlay's files, including on repeated CTest runs.
     fs::create_directories("overlay-profile");
     fs::current_path("overlay-profile");

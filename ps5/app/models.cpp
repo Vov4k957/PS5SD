@@ -168,7 +168,7 @@ std::string package_error(const std::vector<std::string> & args) {
             return "PS5SD_PKG_ONLY requires " + opt + " in " + root.string();
     }
     for (const auto & file : files) {
-        if (!pkg::inside(file.second) || !pkg::regular(fs::u8path(file.second))) {
+        if (!pkg::inside(file.second) || !pkg::regular(fs::u8path(file.second)) || !size_of(fs::u8path(file.second))) {
             return "PS5SD_PKG_ONLY requires " + file.first + " in /app0/models/";
         }
     }
@@ -304,8 +304,19 @@ ModelEntry ModelLibrary::parse_preset(const std::string & id, const std::string 
             }
             continue;
         }
-        // A relative path after a model option comes from the models directory.
-        if (!e.args.empty() && is_model_path_option(e.args.back()) && line[0] != '/' && line[0] != '-') {
+        // sd-server takes separate argv entries. Keep the second '=' in
+        // --params-backend=diffusion=disk and any '=' in the file name.
+        const auto eq = line.find('=');
+        if (eq != std::string::npos) {
+            const auto key = line.substr(0, eq);
+            if (is_model_path_option(key) || key == "--lora-model-dir" || key == "--embd-dir" ||
+                key == "--hires-upscalers-dir" || key == "--params-backend" || key == "--lora-apply-mode" ||
+                key == "--type") {
+                e.args.push_back(key);
+                line.erase(0, eq + 1);
+            }
+        }
+        if (!line.empty() && !e.args.empty() && is_model_path_option(e.args.back()) && line[0] != '/' && line[0] != '-') {
             const auto path = pkg::read(models_dir, line);
             line = path.u8string();
         }
@@ -804,40 +815,31 @@ bool ModelLibrary::remove_variant(const std::string & id_in, std::string & error
     return true;
 }
 
-std::string model_family(const ModelEntry & e) {
+// Only a model option can identify the main weight. A preset's first
+// file can be a text encoder, including in an incomplete draft.
+static std::string primary_file(const ModelEntry & e) {
     for (const char * opt : { "--diffusion-model", "-m", "--model" }) {
         for (size_t i = 0; i + 1 < e.args.size(); i++) {
-            if (e.args[i] == opt) {
-                return net_family(e.args[i + 1]);
-            }
+            if (e.args[i] == opt) return e.args[i + 1];
         }
     }
-    return "";
+    return {};
+}
+
+std::string model_family(const ModelEntry & e) {
+    const auto file = primary_file(e);
+    return file.empty() ? "" : net_family(file);
 }
 
 std::string model_file(const ModelEntry & e) {
-    for (const char * opt : { "--diffusion-model", "-m", "--model" }) {
-        for (size_t i = 0; i + 1 < e.args.size(); i++) {
-            if (e.args[i] == opt) {
-                return fs::u8path(e.args[i + 1]).filename().u8string();
-            }
-        }
-    }
-    return e.files.empty() ? "" : fs::u8path(e.files[0]).filename().u8string();
+    auto file = primary_file(e);
+    if (file.empty() && !e.files.empty()) file = e.files.front();
+    return fs::u8path(file).filename().u8string();
 }
 
 std::string model_path(const ModelEntry & e, const std::string & models_dir) {
-    std::string file;
-    for (const char * opt : { "--diffusion-model", "-m", "--model" }) {
-        for (size_t i = 0; file.empty() && i + 1 < e.args.size(); i++) {
-            if (e.args[i] == opt) {
-                file = e.args[i + 1];
-            }
-        }
-    }
-    if (file.empty() && !e.files.empty()) {
-        file = e.files[0];
-    }
+    auto file = primary_file(e);
+    if (file.empty() && !e.files.empty()) file = e.files.front();
     if (file.empty()) {
         return "";
     }
@@ -1137,7 +1139,14 @@ std::string models_json(const ModelLibrary & library, const std::string & active
             format = { { "file", f.file }, { "label", f.format.label }, { "note", f.format.note }, { "loads", f.format.loads } };
         }
         const std::string path = model_path(e, library.models_dir);
-        const auto packaged = pkg::packaged(path);
+        const auto file = primary_file(e);
+        const bool primary = pkg::inside(file) && pkg::regular(fs::u8path(file));
+        const auto family = file.empty() ? std::string{} : net_family(file);
+        // Keep the primary-file flag for older clients and deletion rules.
+        // A preset may still resolve an encoder, tokenizer or LoRA outside the title.
+        std::map<std::string, float> adapters;
+        const bool complete = primary && e.missing.empty() && package_error(e.args).empty() &&
+                              preset_loras(e, adapters, family);
         nlohmann::json    item = { { "id", e.id },
                          { "name", e.name },
                          { "kind", e.kind },
@@ -1146,7 +1155,7 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "missing", e.missing },
                          { "base", e.base },
                          { "control_net", control_net_name(e) },
-                         { "family", model_family(e) },
+                         { "family", family },
                          { "model_file", model_file(e) },
                          { "part", e.kind == "file" && !e.files.empty() ? net_part(e.files[0]) : "" },
                          { "format", format },
@@ -1154,7 +1163,8 @@ std::string models_json(const ModelLibrary & library, const std::string & active
                          { "negative", e.negative_starter },
                          { "defaults", defaults },
                          { "model_path", path },
-                         { "packaged", !packaged.empty() && std::find(e.files.begin(), e.files.end(), packaged.u8string()) != e.files.end() },
+                         { "packaged", primary },
+                         { "all_packaged", complete },
                          { "installed", e.missing.empty() } };
         // Use the cached header for new drafts, even when the file has been renamed.
         if (item["part"] == "diffusion model") item["stored_type"] = net_precision(e.files.front());

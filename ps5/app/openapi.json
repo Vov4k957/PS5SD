@@ -9602,7 +9602,11 @@
           },
           "packaged": {
             "type": "boolean",
-            "description": "True when the packaged model path occurs in the entry files. Check all_packaged and each weight in the fit response to confirm the encoder and VAE as well."
+            "description": "True when the main model file comes from the title."
+          },
+          "all_packaged": {
+            "type": "boolean",
+            "description": "True if the main file, declared model components and enabled preset LoRAs pass the package check. Check the fit response for a specific request."
           }
         },
         "additionalProperties": true

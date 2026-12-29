@@ -350,10 +350,15 @@ apart, and still silent) or `no ELF loader`. Without it those
   LoRA works on a model of the same family.
 - `model_file` is the file name of the entry's main model file: its diffusion model, else its checkpoint.
   A saved preset has its base's. The web UI shows the presets of one model file together.
-- `model_path` is the same file's path in `/data/PS5SD/models` (`diffusion_models/flux-2-klein-4b-Q4_K_M.gguf`),
-  the `<path>` of the [model info](#model-info) routes; `""` when the file is elsewhere. When the file has an
-  info file or a preview, the entry also has `info`, `preview`, `preview_nsfw_level` and `lookup`, as a LoRA has
-  them.
+- `model_path` is the main file's relative path under `models/`, for example
+  `diffusion_models/flux-2-klein-4b-Q4_K_M.gguf`. The [model info](#model-info)
+  routes use this path. An entry with a preview or metadata can also include
+  `info`, `preview`, `preview_nsfw_level` and `lookup`.
+- `packaged` reports the location of that main file. `all_packaged` also
+  checks the paths of other model files, including a separate tokenizer,
+  and enabled preset LoRAs. The web UI shows **Partial PKG** when only
+  the first check passes. A zero multiplier leaves the adapter disabled.
+  Use the fit response to check the components selected for a specific job.
 - `defaults` are the settings that suit the model. The web UI applies them when you press **Use**. With
   the entry loaded, `steps`, `cfg`, `sampler`, `scheduler`, `width` and `height` are also **the server's
   defaults**: a request that names none of them gets these values, and a request that names one overrides

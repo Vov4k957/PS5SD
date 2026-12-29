@@ -252,6 +252,16 @@
     return m.kind === 'file' ? readable(m.name || m.id) : (m.name || m.id);
   }
 
+  // Older titles only report the primary file. Keep their original label.
+  function packageLabel(v) {
+    if (!v.packaged) return '';
+    return v.all_packaged === false ? 'Partial PKG' : 'PKG';
+  }
+
+  function presetMeta(v) {
+    return [packageLabel(v), subMeta(v)].filter(Boolean).join(' · ') || 'No settings of its own';
+  }
+
   // A preset's settings in one muted line: size, steps, CFG, sampler, LoRAs, hires.
   function subMeta(v) {
     var parts = [];
@@ -328,7 +338,8 @@
     if (why) main.appendChild(el('div', 'mmeta bad', why));
     addTags(main, tagsOf(m.name || m.id, m.files, videoOf(m, d), !!m.control_net, m.family));
     var spec = [bytes(m.bytes)];
-    if (m.packaged) spec.unshift('PKG');
+    var location = packageLabel(g.def || m);
+    if (location) spec.unshift(location);
     if (single && subMeta(m)) spec.push(subMeta(m));
     if (!single) spec.push(g.items.length + ' presets');
     main.appendChild(el('div', 'mmeta', spec.join(' · ')));
@@ -424,7 +435,7 @@
     var vf = v.format && v.format !== formatOf(g) ? v.format : null;
     if (vf) nm.appendChild(formatBadge(vf));
     main.appendChild(nm);
-    main.appendChild(el('div', 'mmeta', subMeta(v) || 'No settings of its own'));
+    main.appendChild(el('div', 'mmeta', presetMeta(v)));
     if (vf) main.appendChild(el('div', 'mmeta' + (vf.loads ? '' : ' bad'), vf.file + ': ' + vf.note));
     if (st.delErr && st.delErr.id === v.id) main.appendChild(el('div', 'mmeta bad', st.delErr.msg));
     row.appendChild(main);
@@ -515,7 +526,7 @@
     if (g.title !== titleOf(v)) where.push(g.title);
     if (r.fam && (g.title + ' ' + titleOf(v)).indexOf(r.fam) < 0) where.push(r.fam);
     if (where.length) main.appendChild(el('div', 'mmeta', where.join(' · ')));
-    main.appendChild(el('div', 'mmeta', subMeta(v) || 'No settings of its own'));
+    main.appendChild(el('div', 'mmeta', presetMeta(v)));
     row.appendChild(main);
     var acts = el('div', 'sacts');
     if (lfam && r.fam === lfam && g !== lg && !st.sw) {

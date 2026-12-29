@@ -641,7 +641,9 @@ class MockModels:
     # Options whose next line is a model file, as is_model_path_option in ps5/app/models.cpp.
     MODEL_OPTIONS = ("-m", "--model", "--diffusion-model", "--high-noise-diffusion-model", "--vae", "--taesd", "--tae",
                      "--clip_l", "--clip_g", "--clip_vision", "--t5xxl", "--llm", "--llm_vision", "--control-net",
-                     "--upscale-model", "--photo-maker", "--audio-vae", "--tokenizer")
+                     "--upscale-model", "--photo-maker", "--audio-vae", "--tokenizer", "--qwen2vl", "--qwen2vl_vision",
+                     "--uncond-diffusion-model", "--audio-encoder", "--embeddings-connectors", "--ip-adapter",
+                     "--motion-module", "--pulid-weights", "--ad-model")
 
     def _text(self, p):
         """The preset's file: its own text once written, else one made up from its fields."""
@@ -675,8 +677,11 @@ class MockModels:
                 elif key == "defaults":
                     defaults = dict(w.split("=", 1) for w in value.split() if "=" in w)
                 continue
+            flag, sep, value = line.partition("=")
+            if sep and flag in self.MODEL_OPTIONS:
+                prev, line = flag, value
             if prev in self.MODEL_OPTIONS:
-                files.append(line[len(self.DIR):] if line.startswith(self.DIR) else line)
+                files.append(line.removeprefix(self.DIR).removeprefix("/app0/models/"))
             prev = line
         if not files:
             return False
