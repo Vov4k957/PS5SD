@@ -13,9 +13,10 @@
     if (!st.video && st.mode === 'guide' && !!st.cn && !!st.cnModel) body.control = true;
     if (!st.video && st.mode === 'edit' && st.init) {
       if (refEdit()) {
-        body.reference_count = st.init2 ? 2 : 1;
-        body.reference_pixels = st.init.canvas.width * st.init.canvas.height;
-        if (st.init2) body.reference_pixels += st.init2.canvas.width * st.init2.canvas.height;
+        var parts = refLayout(f).parts;
+        body.reference_count = parts.length;
+        body.reference_pixels = 0;
+        for (var n = 0; n < parts.length; n++) body.reference_pixels += parts[n].w * parts[n].h;
       } else body.init_image = true;
     }
     // LoRAs that stay next to the weights may leave too little memory: such a run does not start

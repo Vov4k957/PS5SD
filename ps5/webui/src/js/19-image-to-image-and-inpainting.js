@@ -111,13 +111,27 @@
     if (f) readPicture(f, setInit2);
   }
 
-  // A reference picture as a data URL: the part `box` of `src`. With "flux2" (small) it is scaled to
-  // REF_SIDE at most and never enlarged; else it gets the output's area, w x h pixels.
-  function refPicture(src, box, w, h, small) {
-    var k = small ? Math.min(1, REF_SIDE / Math.max(box.w, box.h)) : Math.sqrt(w * h / (box.w * box.h));
-    var tw = Math.max(1, Math.round(box.w * k)), th = Math.max(1, Math.round(box.h * k));
-    var c = canvasOf(tw, th);
-    c.getContext('2d').drawImage(src, box.x, box.y, box.w, box.h, 0, 0, tw, th);
+  // Geometry only. /fit counts precisely the pixels that initRequest encodes.
+  // FLUX.2 takes the cropped first picture and the whole second picture, each
+  // at most REF_SIDE and never enlarged. Other presets use the output area.
+  function refLayout(f) {
+    var small = refPreset() === 'flux2', first = st.init.canvas;
+    var box = centredBox(first.width, first.height, f.w, f.h);
+    function scaled(src, region) {
+      var k = small ? Math.min(1, REF_SIDE / Math.max(region.w, region.h)) : Math.sqrt(f.w * f.h / (region.w * region.h));
+      return { src: src, box: region, w: Math.max(1, Math.round(region.w * k)), h: Math.max(1, Math.round(region.h * k)) };
+    }
+    var parts = [small ? scaled(first, box) : { src: first, box: box, w: f.w, h: f.h }];
+    if (st.init2) {
+      var second = st.init2.canvas;
+      parts.push(scaled(second, { x: 0, y: 0, w: second.width, h: second.height }));
+    }
+    return { small: small, parts: parts };
+  }
+
+  function refPicture(part) {
+    var box = part.box, c = canvasOf(part.w, part.h);
+    c.getContext('2d').drawImage(part.src, box.x, box.y, box.w, box.h, 0, 0, part.w, part.h);
     return c.toDataURL('image/png');
   }
 
@@ -599,8 +613,14 @@
   // of the start image it stands for), crop, soft (the soft mask canvas), source (the start image)}.
   function initRequest(f) {
     var i = st.init, W = i.canvas.width, H = i.canvas.height, gw = f.w, gh = f.h, box;
-    var ref = refEdit();
-    var crop = !!(i.mask && !ref && $('init-crop').checked);
+    if (refEdit()) {
+      // Both generation APIs use only refs in this mode. Do not first
+      // allocate and encode a separate output-sized img2img canvas.
+      var layout = refLayout(f);
+      return { init: null, refs: layout.parts.map(refPicture), refArgs: layout.small ? 'resize_before_vae=false' : '',
+        mask: null, soft: null, w: gw, h: gh, box: layout.parts[0].box, crop: false, source: i.canvas, ref: true };
+    }
+    var crop = !!(i.mask && $('init-crop').checked);
     var b = crop ? maskBounds(i.mask) : null;
     if (b) {
       var pad = Math.max(32, Math.round(Math.max(W, H) / 32), i.extPad || 0);
@@ -619,19 +639,8 @@
     }
     var ic = canvasOf(gw, gh);
     ic.getContext('2d').drawImage(i.canvas, box.x, box.y, box.w, box.h, 0, 0, gw, gh);
-    var out = { init: ic.toDataURL('image/png'), refs: null, refArgs: '', mask: null, soft: null, w: gw, h: gh, box: box, crop: crop, source: i.canvas, ref: ref };
-    if (ref) {
-      // "flux2" takes the references as they are, small; any other preset has them at the output's size
-      var small = refPreset() === 'flux2';
-      out.refs = [small ? refPicture(i.canvas, box, gw, gh, true) : out.init];
-      if (st.init2) {
-        // the second picture whole, with its own aspect: a scene or a thing in it is not cut
-        var s2 = st.init2.canvas;
-        out.refs.push(refPicture(s2, { x: 0, y: 0, w: s2.width, h: s2.height }, gw, gh, small));
-      }
-      if (small) out.refArgs = 'resize_before_vae=false';
-    }
-    if (i.mask && !ref) {
+    var out = { init: ic.toDataURL('image/png'), refs: null, refArgs: '', mask: null, soft: null, w: gw, h: gh, box: box, crop: crop, source: i.canvas, ref: false };
+    if (i.mask) {
       out.soft = softMask(i.mask, box, gw, gh);
       out.mask = out.soft.toDataURL('image/png');
     }
