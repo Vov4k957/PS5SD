@@ -1812,7 +1812,7 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
             // The inventory may confirm a previously computed digest. Never
             // use it as a substitute for hashing a new file.
             const auto title = pkg::root(!t.model).parent_path();
-            const auto key = path.lexically_relative(title).generic_u8string();
+            const auto key = klein::inventory_path(path.lexically_relative(title));
             klein::Inventory inventory;
             cached = inventory.read(title / "ps5sd-inventory.json") && inventory.covers(title, path) &&
                      inventory.doc.at("files").at(key).at("sha256") == lower_of(sha);

@@ -11,6 +11,13 @@
 
 namespace ps5sd::klein {
 
+// The title includes this header in both C++17 (char) and C++20 (char8_t).
+// Inventory keys and preset files use UTF-8 bytes with '/' separators.
+inline std::string inventory_path(const std::filesystem::path & path) {
+    const auto utf8 = path.generic_u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
 // Hashing the complete weights belongs to the PC. The mounted title is
 // immutable. Keep its exact inventory bytes for the conditioning cache key.
 struct Inventory {
@@ -36,7 +43,7 @@ struct Inventory {
         const auto n = std::filesystem::file_size(file, ec);
         if (ec || n == 0) return false;
         const auto & files = doc.at("files");
-        const auto row = files.find(name.generic_u8string());
+        const auto row = files.find(inventory_path(name));
         if (row == files.end() || !row->is_object() || !row->contains("sha256") || !row->contains("bytes") ||
             !row->at("bytes").is_number_unsigned() || !row->at("sha256").is_string()) return false;
         const auto & sha = row->at("sha256").get_ref<const std::string &>();
@@ -86,7 +93,7 @@ inline std::string install_profile(const ModelLibrary & library) noexcept {
                 name.back() == ' ' || name.find_first_of("\\:") != std::string::npos ||
                 std::any_of(name.begin(), name.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }) ||
                 name.back() == '.' || name.find("./") != std::string::npos || name.find(" /") != std::string::npos ||
-                fs::u8path(name).lexically_normal().generic_u8string() != name)
+                inventory_path(fs::u8path(name).lexically_normal()) != name)
                 return "invalid Klein component path";
             const auto component = pkg::packaged(name);
             if (component.empty() || !manifest.covers(title, component))
@@ -94,7 +101,7 @@ inline std::string install_profile(const ModelLibrary & library) noexcept {
             text += std::string(role) == "diffusion" ? "--diffusion-model\n" : std::string("--") + role + "\n";
             // Pin to /app0 even if a future package drops this file and a
             // download with the same relative name exists in writable storage.
-            text += (component.is_absolute() ? component.generic_u8string() : name) + "\n";
+            text += (component.is_absolute() ? inventory_path(component) : name) + "\n";
         }
         text += "--params-backend\ndiffusion=disk\n";
         const auto entry = library.parse_preset(id, text);

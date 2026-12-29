@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "klein_package.hpp"
 #include "klein_rows.hpp"
 #include "photo_cache.hpp"
 #include "load_completion.hpp"
@@ -16,6 +17,16 @@ void require(bool ok, const char* message) {
         std::fprintf(stderr, "%s\n", message);
         std::exit(1);
     }
+}
+
+void package_paths() {
+    namespace fs = std::filesystem;
+    // UTF-8 with two-, three- and four-byte characters, independent of the source encoding.
+    const std::string file = "\xd0\xbb\xd0\xb5\xd1\x81 \xe9\x9b\xaa \xf0\x9f\x8c\xb2.gguf";
+    const auto path = fs::path("models") / "text_encoders" / fs::u8path(file);
+    const auto key = ps5sd::klein::inventory_path(path);
+    require(key == "models/text_encoders/" + file, "inventory preserves UTF-8 bytes and separators");
+    require(ps5sd::klein::inventory_path(fs::u8path(key)) == key, "preset path round trip");
 }
 
 void chat_admission() {
@@ -260,6 +271,7 @@ void reports() {
 } // namespace
 
 int main() {
+    package_paths();
     chat_admission();
     windows();
     rows();

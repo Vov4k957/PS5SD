@@ -51,6 +51,9 @@ target_include_directories(test_mem_fit PRIVATE .. "${SD_DIR}/thirdparty")
 add_test(NAME mem_fit COMMAND test_mem_fit)
 
 add_executable(test_klein test_klein.cpp)
+# main.cpp includes the Klein and package headers under C++20. Keep the
+# library and its package_files tests on C++17, matching build-app.sh.
+target_compile_features(test_klein PRIVATE cxx_std_20)
 target_include_directories(test_klein PRIVATE .. "${SD_DIR}/thirdparty")
 add_test(NAME klein COMMAND test_klein)
 
