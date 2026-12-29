@@ -415,6 +415,11 @@ int main() {
     using namespace ps5sd;
     using nlohmann::json;
     assert(pkg::root() == "pkg-test/models");
+    test_packaged_klein();
+    test_moss_preset();
+    // Count only this overlay's files, including on repeated CTest runs.
+    fs::create_directories("overlay-profile");
+    fs::current_path("overlay-profile");
     auto put = [](fs::path p, const char* text) {
         fs::create_directories(p.parent_path());
         std::ofstream(p) << text;
@@ -463,7 +468,5 @@ int main() {
     assert(!catalog_file_present(CatalogFile{"","other.gguf",6,0},"data/models"));
     std::vector<std::string> del,keep;
     assert(!lib.remove("other.gguf",{},del,keep,err) && fs::exists("data/models/other.gguf"));
-    test_packaged_klein();
-    test_moss_preset();
     std::cout << "package overlays OK\n";
 }
