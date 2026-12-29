@@ -2934,7 +2934,9 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
                 const auto & file = pair.second;
                 // Tokenizers can be directories or JSON. Never parse their contents as tensors.
                 const bool header = pair.first != "tokenizer" && !file.empty();
-                q.files.push_back({ pair.first, header ? net_precision(file) : "", regular_file_bytes(file), pkg::inside(file) });
+                const auto index = packaged_index_bytes(file, !header);
+                const auto bytes = index ? *index : regular_file_bytes(file);
+                q.files.push_back({ pair.first, header && !index ? net_precision(file) : "", bytes, pkg::inside(file) });
             }
             for (const auto & name : q.loras) {
                 const auto bundled = pkg::packaged(name, true);

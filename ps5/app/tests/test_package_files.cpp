@@ -517,6 +517,36 @@ void test_package_status() {
     verify(net + enc + tok + vae + "# defaults: loras=extra.safetensors:0\n", true, true);
     verify(net + enc + tok + vae + "--lora-model-dir\ndata/loras\n", true, false);
     assert(!package_error({"-m", (pkg::root() / "empty.gguf").u8string()}).empty());
+    // The pinned loader treats any weight path ending in .json as an
+    // index. A tokenizer is a different kind of JSON, even in a preset
+    // which also declares a multi-file text encoder.
+    const auto folder = pkg::root() / "split";
+    fs::create_directories(folder);
+    put(folder / "first.safetensors");
+    put("data/models/split/missing.safetensors");
+    std::ofstream(folder / "empty.safetensors").close();
+    const auto split = net + "--llm=split/encoder.json\n" + tok + vae;
+    const auto index = folder / "encoder.json";
+    const auto declaration = [&](const std::string& name) {
+        return json{{"weight_map", {{"a", "first.safetensors"}, {"b", "first.safetensors"}, {"c", name}}}}.dump();
+    };
+    for (const auto& bad : std::vector<std::string>{
+             declaration("missing.safetensors"), declaration("empty.safetensors"),
+             declaration("encoder.json"), declaration("first.safetensors/"),
+             declaration("../net.safetensors"), declaration("./first.safetensors"),
+             declaration("sub//first.safetensors"), declaration(fs::absolute(folder / "first.safetensors").u8string()),
+             "{}", "{", R"({"weight_map":{}})", R"({"weight_map":{"a":4}})", std::string((2 << 20) + 1, ' ')}) {
+        std::ofstream(index, std::ios::binary) << bad;
+        verify(split, false, false);
+        assert(!package_error(lib.parse_preset("bad", split).args).empty());
+    }
+    put(folder / "nested/second.safetensors");
+    std::ofstream(index, std::ios::binary) << declaration("nested/second.safetensors");
+    verify(split, true, true);
+    const auto multi = lib.parse_preset("multi", split);
+    assert(multi.files.size() == 4 && multi.missing.empty());
+    assert(multi.bytes == fs::file_size(index) + 5 * std::string("fixture").size());
+    assert(package_error(multi.args).empty());
     fs::current_path(previous);
 }
 }  // namespace

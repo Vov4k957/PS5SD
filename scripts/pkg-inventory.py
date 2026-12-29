@@ -279,7 +279,7 @@ def enabled_loras(value):
         yield "loras/" + name
 
 
-def preset_paths(text):
+def preset_paths(text, *, indexes=None):
     """Only inspect the paths a preset declares. Never run preset arguments."""
     args, adapters = [], []
     for line in text.split("\n"):
@@ -307,7 +307,12 @@ def preset_paths(text):
         if not plain_name(name):
             raise ValueError(f"missing or external path for {flag}")
         found |= flag in ("-m", "--model", "--diffusion-model")
-        yield "models/" + name
+        path = "models/" + name
+        # The loader accepts any .json weight index, regardless of its
+        # basename. A tokenizer is JSON data and never a weight map.
+        if indexes is not None and flag != "--tokenizer" and name.endswith(".json"):
+            indexes.add(path)
+        yield path
     if not found:
         raise ValueError("preset has no main model")
     if len(adapters) > 1:
@@ -323,9 +328,10 @@ def check_presets(root, presets, files):
     for preset in presets:
         if linked(preset) or not preset.is_file() or preset.stat().st_size > LIMIT:
             raise ValueError(f"invalid preset {preset.name}")
-        paths = set(preset_paths(preset.read_text(encoding="utf-8")))
-        for key in sorted(paths):
-            if key.endswith(".safetensors.index.json") and key in available:
+        indexes = set()
+        paths = set(preset_paths(preset.read_text(encoding="utf-8"), indexes=indexes))
+        for key in sorted(indexes):
+            if key in available:
                 index = available[key]
                 if index.stat().st_size > LIMIT:
                     raise ValueError(f"oversized shard index {key}")
@@ -333,7 +339,10 @@ def check_presets(root, presets, files):
                 mapping = doc.get("weight_map") if isinstance(doc, dict) else None
                 if not isinstance(mapping, dict) or not mapping or not all(plain_name(s) for s in mapping.values()):
                     raise ValueError(f"invalid shard index {key}")
-                paths.update(key.rpartition("/")[0] + "/" + s for s in set(mapping.values()))
+                shards = {key.rpartition("/")[0] + "/" + s for s in mapping.values()}
+                if key in shards:
+                    raise ValueError(f"self-referencing shard index {key}")
+                paths.update(shards)
         missing = sorted(key for key in paths if key not in available or not available[key].stat().st_size)
         if missing:
             raise ValueError(f"{preset.name} needs " + ", ".join(missing))

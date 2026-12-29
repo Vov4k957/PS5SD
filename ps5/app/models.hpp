@@ -49,6 +49,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -139,6 +140,9 @@ bool is_model_path_option(const std::string & option);
 // Inspect the resolved argument vector, including server-args.txt overrides.
 std::vector<std::pair<std::string, std::string>> weight_files(const std::vector<std::string> & args);
 std::string package_error(const std::vector<std::string> & args);
+// Byte count of a packaged weight index and its distinct shards. Zero
+// means an incomplete index. Ordinary files and tokenizer JSON return nullopt.
+std::optional<uint64_t> packaged_index_bytes(const std::string & file, bool tokenizer);
 
 // The sd-server options a preset's "# defaults:" stand for: --steps,
 // --cfg-scale, --sampling-method, --scheduler, --width, --height, --clip-skip. A value that

@@ -39,11 +39,12 @@ also accepts `--params-backend=diffusion=disk` as a single line.
 python3 scripts/pkg-inventory.py path/to/PPSA99576 --check-presets-only --preset path/to/klein.txt --preset path/to/moss.txt
 ~~~
 
-This read-only check needs no executable. It checks declared paths,
-exact case, nonzero sizes, enabled adapters and shards named by a
-safetensors index. The total counts a shared file once. It does not hash
-weights, infer omitted options, validate model contents or write an
-inventory. It cannot tell whether a preset will work in chat.
+This check compares exact paths, sizes and enabled adapters against the
+package tree. A weight path ending in `.json` names a safetensors index,
+including a renamed index. The `--tokenizer` JSON file contains tokenizer
+data and needs no weight map. Shared files count once. The check works
+without a title binary, skips payload hashes and leaves the inventory
+untouched. Chat compatibility requires a separate check.
 
 The same repeatable `--preset` option works when sealing or verifying the
 final tree. A missing component stops the seal before it can replace the
@@ -109,6 +110,13 @@ inside the title. External directory overrides are refused. The loader also chec
 components reached through a safetensors index. Keep the selected Klein network,
 text encoder, VAE and any separate model components together in one title. The fit
 route reports all_packaged only when all recorded sources are present and bundled.
+
+An index may be up to 2 MiB. Use a nonempty `weight_map` whose entries
+name files relative to the index directory. A missing, empty or invalid
+shard prevents the preset from being listed as complete. Library and fit
+totals include the index and count each shard once per index. The loader
+still checks the actual tensors. The automatic Klein profile requires
+one file per component.
 For the sealed inventory and comparisons see [Klein measurements](KLEIN-PERF.md).
 
 ## Reserved chat visits

@@ -91,7 +91,10 @@ void add_files(ModelEntry & e) {
         if (is_model_path_option(e.args[i])) {
             const std::string & f = e.args[i + 1];
             e.files.push_back(f);
-            if (is_file(fs::u8path(f))) {
+            if (const auto index = packaged_index_bytes(f, e.args[i] == "--tokenizer")) {
+                if (*index) e.bytes += *index;
+                else e.missing.push_back(f);
+            } else if (is_file(fs::u8path(f))) {
                 e.bytes += size_of(fs::u8path(f));
             } else {
                 e.missing.push_back(f);
@@ -153,6 +156,41 @@ std::vector<std::pair<std::string, std::string>> weight_files(const std::vector<
     return result;
 }
 
+std::optional<uint64_t> packaged_index_bytes(const std::string & file, bool tokenizer) {
+    // Match ModelLoader::parse_file: only weight arguments ending in .json
+    // are indexes. Never parse a tokenizer or follow a path into writable data.
+    if (tokenizer || file.size() < 5 || file.compare(file.size() - 5, 5, ".json") || !pkg::inside(file))
+        return std::nullopt;
+    const auto index = fs::u8path(file);
+    uint64_t total = size_of(index);
+    if (!total || total > (2u << 20) || !pkg::regular(index)) return 0;
+    std::ifstream in(index, std::ios::binary);
+    if (!in) return 0;
+    const auto doc = nlohmann::json::parse(in, nullptr, false);
+    const auto map = doc.find("weight_map");
+    if (map == doc.end() || !map->is_object() || map->empty()) return 0;
+    std::set<std::string> seen;
+    for (const auto & value : *map) {
+        if (!value.is_string()) return 0;
+        const auto & name = value.get_ref<const std::string &>();
+        if (!seen.insert(name).second) continue;
+        if (name.empty() || name.front() == ' ' || name.front() == '-' || name.front() == '#' ||
+            name.find_first_of("\\:") != std::string::npos ||
+            std::any_of(name.begin(), name.end(), [](unsigned char ch) { return ch < 32 || ch == 127; })) return 0;
+        const auto rel = fs::u8path(name);
+        if (rel.has_root_path() || rel.generic_u8string() != name) return 0;
+        for (const auto & part : rel) {
+            const auto leaf = part.u8string();
+            if (leaf.empty() || leaf.back() == '.' || leaf.back() == ' ') return 0;
+        }
+        const auto shard = index.parent_path() / rel;
+        const auto bytes = size_of(shard);
+        if (shard == index || !pkg::regular(shard) || !bytes || bytes > UINT64_MAX - total) return 0;
+        total += bytes;
+    }
+    return total;
+}
+
 std::string package_error(const std::vector<std::string> & args) {
     const auto files = weight_files(args);
     if (files.empty()) return "No packaged weights selected";
@@ -168,6 +206,8 @@ std::string package_error(const std::vector<std::string> & args) {
             return "PS5SD_PKG_ONLY requires " + opt + " in " + root.string();
     }
     for (const auto & file : files) {
+        if (const auto index = packaged_index_bytes(file.second, file.first == "tokenizer"); index && !*index)
+            return "Missing or invalid packaged shards for " + file.first;
         if (!pkg::inside(file.second) || !pkg::regular(fs::u8path(file.second)) || !size_of(fs::u8path(file.second))) {
             return "PS5SD_PKG_ONLY requires " + file.first + " in /app0/models/";
         }

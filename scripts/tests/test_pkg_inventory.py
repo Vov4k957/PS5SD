@@ -236,6 +236,20 @@ class Inventory(unittest.TestCase):
             index.write_text(bad)
             self.rejected(*args)
 
+    def test_renamed_weight_index_is_checked_but_tokenizer_json_is_not_an_index(self):
+        index = self.models / "text.json"
+        tokenizer = self.models / "tokenizer.safetensors.index.json"
+        tokenizer.write_bytes(b'{"tokenizer":{}}')
+        target = self.preset(model=index.name, extra="--tokenizer=" + tokenizer.name + "\n")
+        args = ["--check-presets-only", "--preset", target]
+        for name in (index.name, "missing.safetensors", "empty.safetensors", "../outside.safetensors",
+                     "./" + self.names[0], "vae//x.safetensors"):
+            (self.models / "empty.safetensors").write_bytes(b"")
+            index.write_text(json.dumps({"weight_map": {"a": name}}))
+            self.rejected(*args)
+        index.write_text(json.dumps({"weight_map": {"a": self.names[0], "b": self.names[0]}}))
+        self.command(*args)
+
     def test_preset_model_flags_match_the_title(self):
         source = (path.parents[1] / "ps5/app/models.cpp").read_text(encoding="utf-8")
         block = source.split("bool is_model_path_option(", 1)[1].split("};", 1)[0]
