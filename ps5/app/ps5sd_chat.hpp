@@ -5,7 +5,8 @@
 #include <map>
 #include <string>
 
-bool ps5sd_chat_preset(const char* id, std::map<std::string, float>& loras);
+bool ps5sd_chat_preset(const char* id, std::map<std::string, float>& loras,
+                       const std::string& revision = {});
 extern "C" bool ps5sd_chat_claim(const char* id);
 
 namespace ps5sd::chat {
@@ -38,18 +39,25 @@ inline bool route(const std::string& method, const std::string& path) {
 // or narrow a JSON number. A masked edit must never turn into a plain edit.
 template<class Json>
 inline bool admit(const Json& body, int repeat, const char* ref_preset,
-                  std::string& operation, std::string& preset) {
+                  std::string& operation, std::string& preset, std::string& revision) {
     if (!enabled() || !body.is_object() || !body.contains("ps5sd_chat") || repeat != 1) return false;
     if (!body.contains("prompt") || !body.at("prompt").is_string()) return false;
     const auto& prompt = body.at("prompt").template get_ref<const std::string&>();
     if (prompt.size() > 32768 || prompt.find_first_not_of(" \t\r\n\f\v") == std::string::npos ||
         prompt.find('\0') != std::string::npos) return false;
     const auto& tag = body.at("ps5sd_chat");
-    if (!tag.is_object() || tag.size() != 2 || !tag.contains("operation") || !tag.contains("preset") ||
+    const bool pinned = tag.contains("preset_revision");
+    if (!tag.is_object() || tag.size() != (pinned ? 3u : 2u) || !tag.contains("operation") || !tag.contains("preset") ||
         !tag.at("operation").is_string() || !tag.at("preset").is_string()) return false;
     const auto& id = tag.at("operation").template get_ref<const std::string&>();
     const auto& selected = tag.at("preset").template get_ref<const std::string&>();
     if (!valid_id(id) || selected.empty() || selected.find('\0') != std::string::npos) return false;
+    if (pinned) {
+        const auto& field = tag.at("preset_revision");
+        if (!field.is_string()) return false;
+        const auto& value = field.template get_ref<const std::string&>();
+        if (value.size() != 64 || value.find_first_not_of("0123456789ABCDEF") != std::string::npos) return false;
+    }
     for (const char* key : {"batch_count", "repeat"}) {
         if (body.contains(key) && (!body.at(key).is_number_integer() || body.at(key) != 1)) return false;
     }
@@ -77,6 +85,7 @@ inline bool admit(const Json& body, int repeat, const char* ref_preset,
     }
     operation = id;
     preset = selected;
+    revision = pinned ? tag.at("preset_revision").template get<std::string>() : std::string{};
     return true;
 }
 
@@ -93,9 +102,9 @@ inline bool resolved_loras(const std::map<std::string, float>& selected,
     return true;
 }
 
+inline std::atomic<bool> visit_used{false};
 inline bool consume_visit() {
-    static std::atomic<bool> used{false};
-    return enabled() && !used.exchange(true);
+    return enabled() && !visit_used.exchange(true);
 }
 
 // The request thread acquires the gate before parsing preset defaults.
@@ -116,6 +125,13 @@ public:
         if (held || !taken().compare_exchange_strong(expected, true)) return false;
         held = true;
         return true;
+    }
+    // Only an exclusive, unclaimed visit can prove there is no image job.
+    // 409 requires looking up the original job. 422 permits immediate return.
+    template<class Ready>
+    int prepare_image(Ready ready) {
+        if (!take() || visit_used.load()) return 409;
+        return ready() ? 0 : 422;
     }
     void release() {
         if (held) {

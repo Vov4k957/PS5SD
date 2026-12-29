@@ -32,8 +32,13 @@ static json admit_sample(const json& sample) {
     if (!chat::valid_id(token) || sample.at("header") != token || !chat::route("POST", path) ||
         path != "/sdcpp/v1/img_gen") return denied;
     chat::visit = token;
-    std::string op, preset;
-    if (!chat::admit(body, 1, ref.c_str(), op, preset)) return denied;
+    std::string op, preset, revision;
+    if (!chat::admit(body, 1, ref.c_str(), op, preset, revision)) return denied;
+    chat::Gate gate;
+    const auto status = gate.prepare_image([&] {
+        return revision.empty() || sample.value("active_revision", "") == revision;
+    });
+    if (status) return {{"admitted", false}, {"status", status}};
     return {{"admitted", true}, {"id", "job_chat_" + op}, {"visit", ps5sd::sha256_hex(token)},
             {"ps5sd_chat", {{"operation", op}, {"preset", preset}, {"request_sha256", ps5sd::sha256_hex(raw)}}}};
 }
@@ -65,6 +70,9 @@ static void concurrent_visit() {
     job.release();
     chat::Gate other;
     require(!other.take() && !chat::consume_visit(), "double release cannot steal a gate or replay a visit");
+    selection.release();
+    // A replay must stay ambiguous even when the preset has since changed.
+    require(other.prepare_image([] { return false; }) == 409, "consumed visit wins over stale preset");
 }
 
 int main(int argc, char** argv) {
@@ -89,6 +97,25 @@ int main(int argc, char** argv) {
     const auto b = admit_sample(env);
     require(a.at("ps5sd_chat").at("request_sha256") != b.at("ps5sd_chat").at("request_sha256"),
             "compare original bytes, not a JSON reserialization");
+    auto pinned = body;
+    pinned["ps5sd_chat"]["preset_revision"] = std::string(64, 'A');
+    env["active_revision"] = std::string(64, 'B');
+    env["body"] = pinned.dump();
+    const auto stale = admit_sample(env);
+    require(!stale.at("admitted").get<bool>() && stale.at("status") == 422, "stale before claim");
+    env["active_revision"] = std::string(64, 'A');
+    require(admit_sample(env).at("admitted"), "stale request did not consume the visit");
+    {
+        chat::Gate held, blocked;
+        require(held.take(), "exclusive gate");
+        require(blocked.prepare_image([] { return false; }) == 409, "busy remains a conflict");
+    }
+    for (const auto& value : json::array({false, nullptr, 0, "", std::string(63, 'A'), std::string(65, 'A'),
+                                         std::string(64, 'a'), std::string(64, 'G')})) {
+        pinned["ps5sd_chat"]["preset_revision"] = value;
+        env["body"] = pinned.dump();
+        require(admit_sample(env) == json{{"admitted",false}}, "malformed revision accepted");
+    }
     for (const auto* key : {"lora", "loras", "steps", "seed", "negative_prompt", "future_field"}) {
         auto wrong = body;
         wrong[key] = json::array();

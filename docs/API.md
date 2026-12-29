@@ -903,8 +903,9 @@ preset updates wait for an ordinary start. At startup PS5SD checks the selected
 Klein preset and its packaged adapters before loading weights. For Klein 9B it
 requires one diffusion model, one text encoder and one VAE. The title rejects
 empty files, unreadable GGUF or safetensors headers, unsupported formats and
-known mismatches in component roles or Klein 9B dimensions. A recurrent
-Qwen3.5 encoder is incompatible even if it has the same embedding width.
+incorrect component roles. The cached headers must identify the Klein
+9B block layout, a 36-layer Qwen3 encoder and a 32-channel FLUX.2 VAE.
+A recurrent Qwen3.5 encoder is incompatible even at the same width.
 An unavailable selection leaves the server in standby. Model paths from
 `server-args.txt` cannot override the selection, including `--option=value`
 arguments. A launch without this handoff retains normal web UI access.
@@ -957,11 +958,24 @@ file lists are not offered to the client during this visit. A generation with
 preset LoRAs still refreshes the normal resolver and checks every path. An
 ordinary launch retains the full catalogs.
 
-`GET /sdcpp/v1/capabilities` advertises ps5sd_chat with schema 1, count 1 and job_prefix
-job_chat_. The laptop supplies ps5sd_chat with operation (32 lowercase hex digits)
-and preset (the currently loaded preset id) on `POST /sdcpp/v1/img_gen`. The tag
-accepts exactly those two keys. Both `batch_count` and `repeat`, when supplied,
-must be the integer 1. Supply a nonblank text prompt of at most 32768 UTF-8 bytes
+During a reserved launch, `GET /sdcpp/v1/capabilities` advertises
+`ps5sd_chat` with schema 1, count 1 and job prefix `job_chat_`. On
+`POST /sdcpp/v1/img_gen`, supply `operation` (32 lowercase hex digits)
+and `preset` (the loaded preset id) inside `ps5sd_chat`.
+When capabilities include `ps5sd_chat.preset_revision: true`, also send
+the exact `preset_revision` verified on `models/active` after fit. Stop if
+that value is absent or invalid. Omit it for older titles. A new title
+still accepts the two original fields from older clients. No other tag keys
+are allowed.
+
+The server checks the revision against the loaded preset under the same gate
+that protects image admission. HTTP 422 (`preset_changed`) means the selected
+preset failed validation before the visit was claimed. Return to PS5LM without
+polling. HTTP 409 can mean an earlier request is already running. Check the
+original job id and keep the visit reserved until its outcome is known.
+
+Both `batch_count` and `repeat`, when supplied, must be the integer 1.
+Supply a nonblank text prompt of at most 32768 UTF-8 bytes
 without embedded NULs. If supplied, output dimensions must be integers from 1
 through 4096 and match the loaded preset as advertised in
 `defaults_by_mode.img_gen`. Follow the advertised generation limits. These

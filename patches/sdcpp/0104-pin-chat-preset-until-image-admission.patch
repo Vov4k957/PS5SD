@@ -1,0 +1,36 @@
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+index 5292a46..8065754 100644
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -439,6 +439,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
+     if (ps5sd::chat::enabled()) {
+         result["ps5sd_chat"] = {{"schema", 1}, {"count", 1}, {"job_prefix", "job_chat_"}};
+         result["ps5sd_chat"]["preset_loras"] = true;
++        result["ps5sd_chat"]["preset_revision"] = true;
+     }
+ #endif
+     result["runtime"]             = model_status(runtime);
+@@ -875,13 +876,20 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
+                 return;
+             }
+             if (body.contains("ps5sd_chat")) {
++                std::string revision;
+                 if (!ps5sd::chat::admit(body, repeat, sd_get_ref_image_preset(runtime->sd_ctx),
+-                                       job->chat_id, job->chat_preset)) {
++                                       job->chat_id, job->chat_preset, revision)) {
+                     send_api_error(res, 400, "invalid_request", "Expected one Klein image or reference edit");
+                     return;
+                 }
+-                if (!job->chat_gate.take() || !ps5sd_chat_preset(job->chat_preset.c_str(), chat_loras)) {
+-                    send_api_error(res, 409, "conflict", "Selected packaged Klein preset is not ready");
++                const int refusal = job->chat_gate.prepare_image([&] {
++                    return ps5sd_chat_preset(job->chat_preset.c_str(), chat_loras, revision);
++                });
++                if (refusal) {
++                    if (refusal == 422)
++                        send_api_error(res, 422, "preset_changed", "Check the selected packaged Klein preset");
++                    else
++                        send_api_error(res, 409, "conflict", "Busy or operation already claimed. Check its job id.");
+                     return;
+                 }
+                 job->chat_sha256 = ps5sd::perf::enabled() ? job->performance.request : ps5sd::sha256_hex(req.body);

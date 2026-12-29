@@ -948,7 +948,7 @@
                               "preset_revision": {
                                 "type": "string",
                                 "pattern": "^[0-9A-F]{64}$",
-                                "description": "Opaque revision of an available preset for this visit only. Echo it when waking from standby and verify the same revision after loading and fit."
+                                "description": "Per-visit revision of the available preset. Echo on wake and on a tagged image request when capabilities advertise preset_revision. Check it after load and fit."
                               },
                               "preset_loras": {
                                 "type": ["integer", "null"],
@@ -5838,6 +5838,10 @@
                           "type": "boolean",
                           "description": "The title accounts for the preset's packaged LoRAs during fit and applies them to the tagged image."
                         },
+                        "preset_revision": {
+                          "type": "boolean",
+                          "description": "Accepts a per-visit preset_revision on the image tag and checks it before claiming the operation."
+                        },
                         "job_prefix": {
                           "type": "string",
                           "const": "job_chat_"
@@ -5923,7 +5927,7 @@
             }
           },
           "409": {
-            "description": "A reserved chat launch rejected the visit or the write target (code reserved). Code conflict means the preset is unavailable, the server is busy, or the operation has already been claimed. Check the original job id before any further action.",
+            "description": "A reserved launch rejected the visit or target (reserved), is busy or has already claimed the operation (conflict). Check only the original job id. Never resubmit.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5934,6 +5938,16 @@
           },
           "413": {
             "description": "The body is over 64 MB (code `payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The selected packaged Klein preset is unavailable or has changed (preset_changed). The server has not claimed this image. The owner can return to PS5LM.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10368,6 +10382,11 @@
               "operation": {
                 "type": "string",
                 "pattern": "^[a-f0-9]{32}$"
+              },
+              "preset_revision": {
+                "type": "string",
+                "pattern": "^[0-9A-F]{64}$",
+                "description": "The verified revision from models/active. Send only when advertised by ps5sd_chat capabilities."
               },
               "preset": {
                 "type": "string",

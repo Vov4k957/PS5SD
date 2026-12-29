@@ -2021,10 +2021,11 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
 
 }  // namespace
 
-bool ps5sd_chat_preset(const char * id, std::map<std::string, float> & loras) {
+bool ps5sd_chat_preset(const char * id, std::map<std::string, float> & loras, const std::string & revision) {
     std::string applied;
     if (!id || !*id || !ps5sd::chat::enabled() || g_quit_requested || g_switch_pending ||
         g_switching || g_standby || g_hold_standby || loaded_id(&applied) != id) return false;
+    if (!revision.empty() && revision != ps5sd::preset_revision(ps5sd::sha256_hex(ps5sd::chat::visit), applied)) return false;
     ModelEntry entry;
     const auto active = read_lines(kModel);
     if (active.empty() || active.front() != id || !loaded_chat_preset(library(), id, applied, entry)) return false;

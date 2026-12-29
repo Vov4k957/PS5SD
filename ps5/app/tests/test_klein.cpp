@@ -21,14 +21,20 @@ void require(bool ok, const char* message) {
 void chat_admission() {
     namespace chat = ps5sd::chat;
     using json = nlohmann::json;
-    std::string op, preset;
+    std::string op, preset, revision;
     const std::string id(32, 'f');
     const json clean = {{"ps5sd_chat", {{"operation", id}, {"preset", "klein-9b"}}},
                         {"prompt", "test"}, {"batch_count", 1}, {"repeat", 1}, {"output_format", "png"}};
-    auto accepted = [&](const json& b) { return chat::admit(b, 1, "flux2", op, preset); };
+    auto accepted = [&](const json& b) { return chat::admit(b, 1, "flux2", op, preset, revision); };
     require(!accepted(clean), "untagged launch");
     chat::visit = std::string(32, 'a');
     require(accepted(clean) && op == id && preset == "klein-9b", "one packaged Klein request");
+    auto pinned = clean;
+    pinned["ps5sd_chat"]["preset_revision"] = std::string(64, 'D');
+    require(accepted(pinned) && revision == std::string(64, 'D'), "forward preset revision");
+    require(accepted(clean) && revision.empty(), "legacy request clears revision");
+    pinned["ps5sd_chat"]["other"] = 1;
+    require(!accepted(pinned), "no extra field on a pinned preset");
     auto missing = clean;
     missing.erase("prompt");
     require(!accepted(missing), "a chat job requires a prompt");
@@ -39,8 +45,8 @@ void chat_admission() {
     }
     auto edit = clean;
     edit["ref_images"] = json::array({"data:image/png;base64,eA=="});
-    require(accepted(edit) && !chat::admit(edit, 1, nullptr, op, preset) &&
-            !chat::admit(edit, 1, "other", op, preset), "only a native flux2 edit");
+    require(accepted(edit) && !chat::admit(edit, 1, nullptr, op, preset, revision) &&
+            !chat::admit(edit, 1, "other", op, preset, revision), "only a native flux2 edit");
     for (const auto& value : json::array({nullptr, "1", false, true, 0, 1.5, 2, 4294967297ULL})) {
         for (auto key : {"batch_count", "repeat"}) {
             auto bad = clean;
@@ -67,7 +73,7 @@ void chat_admission() {
     require(!accepted(bad), "no nul truncation");
     bad = clean;
     bad["output_format"] = 1;
-    require(!accepted(bad) && !chat::admit(clean, 2, "flux2", op, preset), "output and repeat");
+    require(!accepted(bad) && !chat::admit(clean, 2, "flux2", op, preset, revision), "output and repeat");
     chat::visit.clear();
 }
 

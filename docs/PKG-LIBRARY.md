@@ -72,8 +72,9 @@ For the sealed inventory and comparisons see [Klein measurements](KLEIN-PERF.md)
 
 The [chat API](API.md#optional-klein-measurements-and-chat) uses a
 per-visit revision to keep the selected preset and adapter strengths
-consistent from standby to the memory check. The revision does not
-verify the contents of the weights.
+consistent from standby through the final image request on titles that
+advertise this capability. The revision covers the selection and settings.
+The PC inventory separately records the weight file digests.
 
 For custom Klein 9B presets the title checks the same block structure
 at other precisions. It checks all 8 double and 24 single blocks, both
