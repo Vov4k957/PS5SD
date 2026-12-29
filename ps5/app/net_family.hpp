@@ -67,6 +67,9 @@ KleinPart klein_part(const std::string & path);
 // Reserved chat visits reject incompatible interfaces even for user presets.
 // Unlike the packaged reference profile this accepts other quantizations.
 bool klein_9b_component(const std::string & path, const std::string & role);
+// Manual selection rejects a known mismatch, while leaving formats such
+// as sharded indexes to the loader. This is not sufficient for chat.
+bool klein_9b_conflict(const std::string & path, const std::string & role);
 // The split MOSS-Image presets use Qwen3.5 9B and the FLUX.2 VAE.
 bool moss_component(const std::string & path, const std::string & role);
 

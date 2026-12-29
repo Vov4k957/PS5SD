@@ -171,6 +171,26 @@ void test_packaged_klein() {
     const auto net_line = "--diffusion-model\n" + net + "\n";
     const auto llm_line = "--llm\n" + llm + "\n";
     const auto vae_line = "--vae\n" + vae + "\n";
+    // Manual selection must catch a known wrong component before unloading
+    // the current model, including where both encoders live in one PKG.
+    auto manual_issue = [&](const std::string& args) {
+        const auto entry = lib.parse_preset("manual", args);
+        assert(entry.missing.empty() && model_family(entry) == "FLUX.2 Klein 9B");
+        return part_reason(entry);
+    };
+    ModelEntry raw_klein;
+    raw_klein.kind = "file";
+    raw_klein.files = { (pkg::root() / net).u8string() };
+    assert(part_reason(raw_klein).find("Qwen3 8B") != std::string::npos);
+    assert(manual_issue(text).empty());
+    assert(manual_issue(text + llm_line).find("--llm") != std::string::npos);
+    assert(manual_issue(text + vae_line).find("--vae") != std::string::npos);
+    assert(manual_issue(net_line + llm_line + "--vae\n" + llm + "\n").find("--vae") != std::string::npos);
+    assert(manual_issue(net_line + "--llm\n" + vae + "\n" + vae_line).find("--llm") != std::string::npos);
+    // The title has no single-file tensor description for an index.
+    // Leave sharded models to the loader in manual mode.
+    std::ofstream(pkg::root() / "split-encoder.json") << json{{"weight_map", {{"a", llm}}}};
+    assert(manual_issue(net_line + "--llm\nsplit-encoder.json\n" + vae_line).empty());
     auto reject_components = [&](const std::string& args) {
         std::ofstream(custom) << args;
         assert(!chat_load_preset(lib, variant, current));
@@ -190,6 +210,7 @@ void test_packaged_klein() {
     tensor_header(pkg::root() / "incompatible.gguf", other_llm);
     assert(net_part((pkg::root() / "incompatible.gguf").string()) == "text encoder");
     reject_components(net_line + "--llm\nincompatible.gguf\n" + vae_line);
+    assert(!manual_issue(net_line + "--llm\nincompatible.gguf\n" + vae_line).empty());
     // A generic text encoder or VAE must not pass just because the role
     // matches. In particular T5-XXL can also be 4096 wide.
     tensor_header(pkg::root() / "clip.safetensors", {
@@ -214,6 +235,7 @@ void test_packaged_klein() {
                                           {pair.second, {8192, 4}, "F32"}};
         tensor_header(pkg::root() / pair.first, hybrid);
         assert(net_part((pkg::root() / pair.first).string()) == "text encoder");
+        assert(manual_issue(net_line + "--llm=" + pair.first + "\n" + vae_line).find("Qwen3") != std::string::npos);
         reject_components(net_line + "--llm\n" + pair.first + "\n" + vae_line);
     }
 
@@ -245,6 +267,7 @@ void test_packaged_klein() {
     tensor_header(pkg::root() / "latent-16.safetensors", other_vae);
     assert(net_part((pkg::root() / "latent-16.safetensors").string()) == "VAE");
     reject_components(net_line + llm_line + "--vae\nlatent-16.safetensors\n");
+    assert(!manual_issue(net_line + llm_line + "--vae\nlatent-16.safetensors\n").empty());
     other_vae = klein_fixtures::vae();
     other_vae.front().shape[0] = 32;
     tensor_header(pkg::root() / "encoder-32.safetensors", other_vae);
@@ -263,6 +286,7 @@ void test_packaged_klein() {
     tensor_header(pkg::root() / "vae-half.safetensors", half_vae);
     std::ofstream(custom) << net_line + "--llm\ntext-half.safetensors\n--vae\nvae-half.safetensors\n";
     assert(chat_load_preset(lib, variant, current, variant));
+    assert(part_reason(current).empty());
     auto hf = half_llm;
     hf.front().name = "model.embed_tokens.weight";
     for (int i = 0; i < 36; ++i) {

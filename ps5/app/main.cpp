@@ -982,9 +982,9 @@ bool server_plan(ServerPlan & plan, std::string & error, const std::string & wak
             return false;
         }
         // A selected preset can be edited between a switch and startup.
-        // Recheck MOSS-Image before sd.cpp constructs its tokenizer or encoder.
-        const bool moss = !reserved && model_family(entry) == "MOSS-Image";
-        if (moss) {
+        // Recheck the selected components before constructing either encoder.
+        const auto family = reserved ? std::string{} : model_family(entry);
+        if (family == "MOSS-Image" || family == "FLUX.2 Klein 9B") {
             const auto part = part_reason(entry);
             if (!part.empty()) {
                 error = part;
@@ -993,10 +993,9 @@ bool server_plan(ServerPlan & plan, std::string & error, const std::string & wak
         }
         std::vector<std::string> kept;
         for (size_t i = 0; i < extra.size(); i++) {
-            if (reserved || moss) {
-                const auto eq = extra[i].find('=');
-                if (eq != std::string::npos && is_model_path_option(extra[i].substr(0, eq))) continue;
-            }
+            // The selected entry owns both forms of every model path.
+            const auto eq = extra[i].find('=');
+            if (eq != std::string::npos && is_model_path_option(extra[i].substr(0, eq))) continue;
             if (is_model_path_option(extra[i]) && i + 1 < extra.size()) {
                 std::printf("ps5sd: server-args.txt: %s %s left out, the model is %s\n", extra[i].c_str(),
                             extra[i + 1].c_str(), entry.id.c_str());

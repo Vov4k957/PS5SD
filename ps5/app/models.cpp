@@ -904,7 +904,25 @@ static bool moss_tokenizer_file(const std::string & path) {
 }
 
 std::string part_reason(const ModelEntry & e) {
-    if (e.kind == "preset" && model_family(e) == "MOSS-Image") {
+    const auto preset_family = e.kind == "preset" ? model_family(e) : std::string{};
+    if (preset_family == "FLUX.2 Klein 9B") {
+        // The two Qwen encoders can share a directory and an embedding
+        // width. Reject known mismatches before dropping a working model.
+        bool llm = false, vae = false;
+        for (const auto & file : weight_files(e.args)) {
+            if (file.first == "llm") {
+                if (llm || klein_9b_conflict(file.second, "text encoder"))
+                    return "FLUX.2 Klein 9B needs one Qwen3 8B text encoder (--llm). "
+                           "Check for a Qwen3.5 encoder from MOSS-Image.";
+                llm = true;
+            } else if (file.first == "vae") {
+                if (vae || klein_9b_conflict(file.second, "VAE"))
+                    return "FLUX.2 Klein 9B needs one FLUX.2 VAE with 32 latent channels (--vae).";
+                vae = true;
+            }
+        }
+    }
+    if (preset_family == "MOSS-Image") {
         // A wrong encoder can also be 4096 wide. Check its architecture
         // before unloading the current model. A tokenizer is not a tensor.
         const auto files = weight_files(e.args);
@@ -939,6 +957,8 @@ std::string part_reason(const ModelEntry & e) {
     const std::string what   = part == "diffusion model" && !family.empty() ? "the " + family + " diffusion model" : "the " + part;
     const std::string others = part == "diffusion model" && family == "MOSS-Image"
                                    ? "Qwen3.5 9B, its tokenizer (--tokenizer) and a FLUX.2 VAE"
+                               : part == "diffusion model" && family == "FLUX.2 Klein 9B"
+                                   ? "Qwen3 8B (--llm) and a FLUX.2 VAE with 32 latent channels"
                                : part == "diffusion model" ? "a text encoder and a VAE"
                                : part == "text encoder"  ? "a diffusion model and a VAE"
                                                          : "a diffusion model and a text encoder";

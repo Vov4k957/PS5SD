@@ -28,6 +28,15 @@ Keep different encoder files under distinct paths. Store a separate
 tokenizer under `models/tokenizers/` and reference it with `--tokenizer`.
 Keep adapter paths relative to `loras/`.
 
+When you select a preset, its model paths take precedence over old
+entries in `server-args.txt`, including `--llm=...` and `--tokenizer=...`.
+Before switching away from a working model, PS5SD checks a manual
+Klein 9B preset for repeated encoder or VAE options and known incompatible
+headers. A Qwen3.5 encoder from MOSS-Image is incompatible even if the
+embedding width matches. The title repeats the check at startup. The
+loader still handles unknown layouts and sharded weights in manual mode.
+Reserved chat visits have the stricter checks below.
+
 To check an unpacked directory before building a title, pass each
 writable preset explicitly. Presets may use relative model names or
 absolute `/app0/models/` paths. The latter pin the packaged files.

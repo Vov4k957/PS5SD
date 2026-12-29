@@ -781,6 +781,11 @@ bool klein_9b_component(const std::string & path, const std::string & role) {
     return role == "diffusion model" && s.layout == KleinPart::diffusion;
 }
 
+bool klein_9b_conflict(const std::string & path, const std::string & role) {
+    Seen s;
+    return seen(path, s) && (s.header.conflict || s.header.adapter || (!s.part.empty() && s.part != role));
+}
+
 bool moss_component(const std::string & path, const std::string & role) {
     Seen s;
     if (!seen(path, s) || !s.size || !s.format.loads || s.header.adapter) return false;
