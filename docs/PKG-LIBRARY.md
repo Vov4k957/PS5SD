@@ -67,3 +67,18 @@ components reached through a safetensors index. Keep the selected Klein network,
 text encoder, VAE and any separate model components together in one title. The fit
 route reports all_packaged only when all recorded sources are present and bundled.
 For the sealed inventory and comparisons see [Klein measurements](KLEIN-PERF.md).
+
+## Reserved chat visits
+
+The [chat API](API.md#optional-klein-measurements-and-chat) uses a
+per-visit revision to keep the selected preset and adapter strengths
+consistent from standby to the memory check. The revision does not
+verify the contents of the weights.
+
+For custom Klein 9B presets, the title also checks known component
+dimensions from cached tensor headers. These include the encoder width
+of 4096, image and conditioning inputs of 128 and 12288, and the VAE's
+32 latent channels. A complete model in the adapter slot or a LoRA in a
+primary slot is rejected when its tensor keys identify the mismatch.
+The check accepts different precisions with compatible dimensions.
+A `tight` fit for an unmeasured configuration is not a memory guarantee.

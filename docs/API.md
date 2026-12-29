@@ -893,8 +893,9 @@ cancellation are available to this writer. The first claim consumes the visit.
 A reserved start takes priority over `PS5SD_ONESHOT`. Downloads and catalog
 preset updates wait for an ordinary start. At startup PS5SD checks the selected
 Klein preset and its packaged adapters before loading weights. For Klein 9B it
-requires one diffusion model, one text encoder and one VAE. Empty files and
-recognized mismatches between components and their roles prevent loading.
+requires one diffusion model, one text encoder and one VAE. The title rejects
+empty files, unreadable GGUF or safetensors headers, unsupported formats and
+known mismatches in component roles or Klein 9B dimensions.
 An unavailable selection leaves the server in standby. Model paths from
 `server-args.txt` cannot override the selection, including `--option=value`
 arguments. A launch without this handoff retains normal web UI access.
@@ -902,7 +903,8 @@ arguments. A launch without this handoff retains normal web UI access.
 Use `GET /ps5sd/v1/app/models/active` to check the selected preset before loading it
 and again after the fit check. It returns the same load state and `chat_visit` as
 the full library. Its `models` array contains at most one row with `id`, `kind`,
-`family`, `installed`, `packaged`, `preset_loras` and `missing`. The array is empty while switching
+`family`, `installed`, `packaged`, `preset_loras` and `missing`. An available
+preset also includes `preset_revision`. The array is empty while switching
 or if the selection is missing, ambiguous or has weights outside the package.
 During startup, `switching` stays true until the first load or confirmed standby.
 For a loaded preset the server also compares the resolved arguments, defaults
@@ -913,16 +915,27 @@ Outside a reserved visit the endpoint returns 409. On an older server a 404 or 4
 from the first read permits using the full library for that visit. Verify the visit
 hash and preset on both reads, and keep the separate memory and weight checks.
 
+When supplied, `preset_revision` contains 64 uppercase hexadecimal characters.
+Echo it alongside `id` on wake, then verify the same revision after loading
+and after the memory check. Its scope is one visit. It binds the selection,
+including adapter strengths, without exposing those settings in the row.
+If the revision changes, stop before submitting the image.
+A client talking to an older server may receive no revision at all.
+
 During a reserved visit, `POST /ps5sd/v1/app/models/active` can only start
 the selected, fully packaged Klein preset from standby. This path never
-rewrites `model.txt`. A changed selection, missing adapter or held standby
-returns 409. A 202 returns the compact load state. Wait for `switching` to
-clear and verify the loaded preset before continuing. Outside a visit, the
-normal selection endpoint still persists the chosen id and lists the library.
+rewrites `model.txt`. A changed selection, missing adapter, held standby
+or stale revision returns 409. The title checks the accepted selection again
+in the loading thread, including for legacy requests with only an ID. A 202
+returns the compact load state. Wait for `switching` to clear and verify the
+loaded preset before continuing. Outside a visit, the normal selection
+endpoint still persists the chosen id and lists the library.
 
 The selected preset may include the web UI's `loras=path:strength` entries.
 `preset_loras` is the number of enabled adapters. A null count and `packaged: false`
-mean the list is malformed or an enabled adapter is unavailable in the package.
+mean the list is malformed or an enabled adapter is unavailable or incompatible.
+For a 9B visit a recognized adapter from another family cannot be substituted.
+An adapter with only a shared FLUX family hint remains eligible.
 A nonzero count requires `ps5sd_chat.preset_loras: true` in capabilities and
 the same number of packaged `lora` rows in the memory check. Send no adapter
 list. PS5SD reads the preset for both fit and generation and checks the resolved

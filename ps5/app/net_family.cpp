@@ -450,10 +450,35 @@ std::string net_family_of(const std::vector<NetTensor> & tensors) {
     return "";
 }
 
-std::string net_part_of(const std::vector<NetTensor> & tensors) {
+struct KleinHeader {
+    bool conflict = false;
+    bool primary  = false;
+    bool adapter  = false;
+};
+
+// The header cache already knows the family. Do not classify all tensor
+// names a second time just to decide whether this is a standalone part.
+static std::string classify_part(const std::vector<NetTensor> & tensors, bool net, KleinHeader * header = nullptr) {
     bool text_encoder = false, vae = false;
     for (const NetTensor & t : tensors) {
-        const std::string k = key_of(t.name).k;
+        const auto key = key_of(t.name);
+        const auto & k = key.k;
+        // A 9B chat preset can name a different Qwen encoder or an older
+        // VAE. Their roles match, but the dimensions fed to Klein do not.
+        if (header && (key.role == Role::down || key.role == Role::up)) header->adapter = true;
+        if (header && key.role == Role::weight) {
+            const auto & dims = t.shape;
+            const bool table = k == "token.embd" || k == "model.embed.tokens";
+            const bool image = k == "img.in" || k == "x.embedder";
+            const bool text = k == "txt.in" || k == "context.embedder";
+            const bool encoder = ends(k, "encoder.conv.out"), decoder = ends(k, "decoder.conv.in");
+            if (table || image || text || encoder || decoder) header->primary = true;
+            if ((table && (dims.size() != 2 || dims[1] != 4096)) ||
+                (image && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 128)) ||
+                (text && (dims.size() != 2 || dims[0] != 4096 || dims[1] != 12288)) ||
+                (encoder && (dims.size() != 4 || dims[0] != 64)) ||
+                (decoder && (dims.size() != 4 || dims[1] != 32))) header->conflict = true;
+        }
         // CLIP (text_model, OpenCLIP's resblocks), T5 (encoder.block), an LLM
         // (llama.cpp's blk.N and token_embd, or Hugging Face's layers.N.self_attn),
         // and the text encoders inside a checkpoint (cond_stage_model, conditioner)
@@ -469,11 +494,14 @@ std::string net_part_of(const std::vector<NetTensor> & tensors) {
             vae = true;
         }
     }
-    const bool net = !net_family_of(tensors).empty();
     if (net) {
         return text_encoder ? "" : "diffusion model";
     }
     return text_encoder ? "text encoder" : vae ? "VAE" : "";
+}
+
+std::string net_part_of(const std::vector<NetTensor> & tensors) {
+    return classify_part(tensors, !net_family_of(tensors).empty());
 }
 
 NetFormat net_format_of(const std::vector<NetTensor> & tensors, const ComfyQuant & quant) {
@@ -632,6 +660,7 @@ struct Seen {
     NetFormat          format;
     std::string        precision;
     KleinPart          klein = KleinPart::none;
+    KleinHeader        header{};
 };
 
 // A file's family, part and format, read once per path, size and modification time.
@@ -658,13 +687,20 @@ bool seen(const std::string & path, Seen & out) {
     ComfyQuant             quant;
     out = Seen{ size, time, "", "", {}, "" };
     if (read_net_tensors(path, tensors, &quant)) {
+        out.header.conflict = tensors.empty();
         out.family = net_family_of(tensors);
-        out.part   = net_part_of(tensors);
+        out.part   = classify_part(tensors, !out.family.empty(), &out.header);
         out.format = net_format_of(tensors, quant);
         out.precision = net_precision_of(tensors);
         if (out.format.loads && ((out.family == "FLUX.2 Klein 9B" && out.precision == "BF16") ||
                                  (out.part == "text encoder" && out.precision == "Q8_0") || out.part == "VAE"))
             out.klein = klein_part_of(tensors);
+    } else {
+        // Do not mistake a truncated tensor header for an unfamiliar
+        // but usable part. Other container types keep their old fallback.
+        auto ext = p.extension().u8string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+        out.header.conflict = ext == ".gguf" || ext == ".safetensors" || ext == ".sft";
     }
     std::lock_guard<std::mutex> lock(mu);
     cache[path] = out;
@@ -681,6 +717,15 @@ std::string net_part(const std::string & path) {
 std::string net_family(const std::string & path) {
     Seen s;
     return seen(path, s) ? s.family : "";
+}
+
+bool klein_9b_component(const std::string & path, const std::string & role) {
+    Seen s;
+    if (!seen(path, s) || !s.size || !s.format.loads || s.header.conflict) return false;
+    // A small adapter may carry only a shared FLUX hint. Neither a full
+    // component nor an adapter for another family can substitute for it.
+    if (role == "lora") return !s.header.primary && starts("FLUX.2 Klein 9B", s.family);
+    return !s.header.adapter && (s.part.empty() || s.part == role);
 }
 
 KleinPart klein_part(const std::string & path) {

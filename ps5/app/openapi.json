@@ -945,6 +945,11 @@
                               "preset_loras"
                             ],
                             "properties": {
+                              "preset_revision": {
+                                "type": "string",
+                                "pattern": "^[0-9A-F]{64}$",
+                                "description": "Opaque revision of an available preset for this visit only. Echo it when waking from standby and verify the same revision after loading and fit."
+                              },
                               "preset_loras": {
                                 "type": ["integer", "null"],
                                 "minimum": 0,
@@ -999,6 +1004,11 @@
                   "id"
                 ],
                 "properties": {
+                  "preset_revision": {
+                    "type": "string",
+                    "pattern": "^[0-9A-F]{64}$",
+                    "description": "On a reserved wake, reject a preset changed since the selected entry was read. Omitted by legacy clients. Ignored for ordinary launches."
+                  },
                   "id": {
                     "type": "string",
                     "description": "The id of a library entry."

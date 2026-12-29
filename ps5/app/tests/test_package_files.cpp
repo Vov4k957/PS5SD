@@ -131,7 +131,23 @@ void test_packaged_klein() {
     const auto& row = selected.at("models").at(0);
     assert(row.at("id") == id && row.at("kind") == "preset" && row.at("family") == "FLUX.2 Klein 9B");
     assert(row.at("packaged") == true && row.at("installed") == true && row.at("missing") == json::array());
-    assert(row.size() == 7 && row.at("preset_loras") == 0 && !selected.contains("prompt"));
+    assert(row.contains("preset_revision") && "standby must pin the selected preset");
+    const auto revision = row.at("preset_revision").get<std::string>();
+    assert(revision.size() == 64 && revision != key && row.size() == 8);
+    assert(revision == preset_revision(visit, key));
+    std::string supplied;
+    json wake = {{"id", id}, {"preset_revision", revision}};
+    assert(id_from_json(wake.dump(), &supplied) == id && supplied == revision);
+    for (const json & invalid : json::array({nullptr, 42, "", "A", std::string(64, 'G'), std::string(65, 'A')})) {
+        wake["preset_revision"] = invalid;
+        assert(id_from_json(wake.dump(), &supplied).empty() && supplied.empty());
+        assert(id_from_json(wake.dump()) == id);  // ordinary switches ignore chat metadata
+    }
+    wake.erase("preset_revision");
+    assert(id_from_json(wake.dump(), &supplied) == id && supplied.empty());
+    assert(row.at("preset_loras") == 0 && !selected.contains("prompt"));
+    const auto another = json::parse(active_model_json(lib, id, id, false, false, std::string(64, 'B'), key));
+    assert(another.at("models").at(0).at("preset_revision") != revision);
     assert(json::parse(active_model_json(lib, id, "", false, true, visit)).at("models").at(0) == row);
     assert(json::parse(active_model_json(lib, id, "", true, false, visit)).at("models").empty());
     assert(json::parse(active_model_json(lib, id, "", false, false, visit)).at("models").empty());
@@ -144,7 +160,11 @@ void test_packaged_klein() {
     const auto custom = fs::path(lib.presets_dir) / (variant + ".txt");
     const auto adapter = pkg::root(true) / "styles/a b.safetensors";
     fs::create_directories(adapter.parent_path());
-    std::ofstream(adapter) << "fixture";
+    auto adapter_tensors = [](int width) -> klein_fixtures::List {
+        return {{"lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight", {64, width}, "F16"},
+                {"lora_unet_double_blocks_0_img_mlp_0.lora_up.weight", {6 * width, 64}, "F16"}};
+    };
+    tensor_header(adapter, adapter_tensors(4096));
     const auto text = "--diffusion-model\n" + net + "\n--llm\n" + llm + "\n--vae\n" + vae +
                       "\n--vae-tiling\n--vae-tile-size\n256\n"
                       "# defaults: cfg=1 height=704 loras=styles/a%20b.safetensors:1 sampler=euler scheduler=flux2 steps=4 width=384\n";
@@ -163,6 +183,80 @@ void test_packaged_klein() {
                               net_line + "--llm\n" + vae + "\n--vae\n" + llm + "\n" }) {
         reject_components(args);
     }
+    // A component may have the right role but a different Klein interface.
+    // Use different paths so a filesystem with coarse timestamps cannot mask a change.
+    auto other_llm = klein_fixtures::text();
+    other_llm.front().shape[1] = 2560;
+    tensor_header(pkg::root() / "incompatible.gguf", other_llm);
+    assert(net_part((pkg::root() / "incompatible.gguf").string()) == "text encoder");
+    reject_components(net_line + "--llm\nincompatible.gguf\n" + vae_line);
+
+    auto other_net = klein_fixtures::diffusion();
+    other_net[1].shape[1] = 7680;
+    tensor_header(pkg::root() / "condition-7680.safetensors", other_net);
+    reject_components("--diffusion-model\ncondition-7680.safetensors\n" + llm_line + vae_line);
+    other_net = klein_fixtures::diffusion(true);
+    other_net[0].shape[1] = 64;
+    tensor_header(pkg::root() / "patch-64.safetensors", other_net);
+    reject_components("--diffusion-model\npatch-64.safetensors\n" + llm_line + vae_line);
+
+    auto other_vae = klein_fixtures::vae();
+    other_vae.back().shape[1] = 16;
+    tensor_header(pkg::root() / "latent-16.safetensors", other_vae);
+    assert(net_part((pkg::root() / "latent-16.safetensors").string()) == "VAE");
+    reject_components(net_line + llm_line + "--vae\nlatent-16.safetensors\n");
+    other_vae = klein_fixtures::vae();
+    other_vae.front().shape[0] = 32;
+    tensor_header(pkg::root() / "encoder-32.safetensors", other_vae);
+    reject_components(net_line + llm_line + "--vae\nencoder-32.safetensors\n");
+
+    std::ofstream(pkg::root() / "truncated.gguf", std::ios::binary) << "GGUF";
+    reject_components(net_line + "--llm\ntruncated.gguf\n" + vae_line);
+    tensor_header(pkg::root() / "empty.safetensors", {});
+    reject_components(net_line + llm_line + "--vae\nempty.safetensors\n");
+    // The activation check is independent of the recipe's Q8_0 and F32.
+    auto half_llm = klein_fixtures::text();
+    for (auto& t : half_llm) if (t.dtype == "Q8_0") t.dtype = "F16";
+    tensor_header(pkg::root() / "text-half.safetensors", half_llm);
+    auto half_vae = klein_fixtures::vae();
+    for (auto& t : half_vae) t.dtype = "F16";
+    tensor_header(pkg::root() / "vae-half.safetensors", half_vae);
+    std::ofstream(custom) << net_line + "--llm\ntext-half.safetensors\n--vae\nvae-half.safetensors\n";
+    assert(chat_load_preset(lib, variant, current, variant));
+
+    // A real file with a valid scale is insufficient if the adapter
+    // targets the wrong hidden width. Disabled adapters remain irrelevant.
+    const auto smaller = adapter.parent_path() / "smaller.safetensors";
+    tensor_header(smaller, adapter_tensors(3072));
+    assert(net_family(smaller.string()) == "FLUX.2 Klein 4B");
+    auto replaced = [&](const std::string& list) {
+        auto body = text;
+        const std::string good = "styles/a%20b.safetensors:1";
+        body.replace(body.find(good), good.size(), list);
+        return body;
+    };
+    reject_components(replaced("styles/smaller.safetensors:1"));
+    reject_components(replaced("styles/a%20b.safetensors:1,styles/smaller.safetensors:0.1"));
+    std::ofstream(custom) << replaced("styles/smaller.safetensors:0,styles/a%20b.safetensors:1");
+    assert(chat_load_preset(lib, variant, current, variant));
+    std::ofstream(adapter.parent_path() / "broken.safetensors", std::ios::binary) << "broken";
+    reject_components(replaced("styles/broken.safetensors:1"));
+    tensor_header(adapter.parent_path() / "whole.safetensors", klein_fixtures::diffusion());
+    reject_components(replaced("styles/whole.safetensors:1"));
+    // Family and precision alone cannot distinguish an adapter from a
+    // complete 9B network. Check both directions outside the BF16 recipe.
+    auto half_net = klein_fixtures::diffusion();
+    for (auto& t : half_net) t.dtype = "F16";
+    tensor_header(adapter.parent_path() / "diffusion-half.safetensors", half_net);
+    tensor_header(pkg::root() / "net-half.safetensors", half_net);
+    std::ofstream(custom) << "--diffusion-model\nnet-half.safetensors\n" + llm_line + vae_line;
+    assert(chat_load_preset(lib, variant, current, variant));
+    tensor_header(adapter.parent_path() / "llm-half.safetensors", half_llm);
+    reject_components(replaced("styles/diffusion-half.safetensors:1"));
+    reject_components(replaced("styles/llm-half.safetensors:1"));
+    tensor_header(pkg::root() / "only-adapter.safetensors", adapter_tensors(4096));
+    reject_components("--diffusion-model\nonly-adapter.safetensors\n" + llm_line + vae_line);
+
     std::ofstream(pkg::root() / vae, std::ios::binary).close();
     reject_components(text);
     tensor_header(pkg::root() / vae, klein_fixtures::vae());
@@ -183,6 +277,18 @@ void test_packaged_klein() {
     const auto present = active_row();
     assert(present.at("family") == "FLUX.2 Klein 9B" && present.at("preset_loras") == 1 && present.at("packaged") == true);
     assert(present.dump().find("styles/") == std::string::npos && !present.contains("defaults"));
+    // The selection and adapter count can stay the same between the client's
+    // GET, wake request and worker load, while the actual strength has changed.
+    const auto accepted_key = preset_key(v);
+    assert(chat_load_preset(lib, variant, current, variant, accepted_key));
+    auto rescaled = text;
+    rescaled.replace(rescaled.find(":1 sampler"), 2, ":0.5");
+    std::ofstream(custom) << rescaled;
+    assert(!chat_load_preset(lib, variant, current, {}, accepted_key));
+    const auto changed = json::parse(active_model_json(lib, variant, "", false, true, visit)).at("models").at(0);
+    assert(changed.at("preset_loras") == 1 && changed.at("preset_revision") != present.at("preset_revision"));
+    std::ofstream(custom) << text;
+    assert(chat_load_preset(lib, variant, current, {}, accepted_key));
     auto try_list = [&](const std::string& list) {
         ModelEntry test;
         test.defaults = {{"loras", list}};
@@ -192,7 +298,7 @@ void test_packaged_klein() {
            loras.size() == 1 && loras.begin()->second == -0.75f);
     const std::string good = "styles/a%20b.safetensors:1";
     const auto unicode = adapter.parent_path() / fs::u8path(u8"\u0442\u0435\u0441\u0442.safetensors");
-    std::ofstream(unicode) << "second";
+    tensor_header(unicode, adapter_tensors(4096));
     assert(try_list(good + ",styles/%D1%82%D0%B5%D1%81%D1%82.safetensors:1.75") &&
            loras.size() == 2 && loras.at(u8"styles/\u0442\u0435\u0441\u0442.safetensors") == 1.75f);
     fs::remove(unicode);

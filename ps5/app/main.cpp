@@ -385,6 +385,7 @@ std::atomic<bool> g_quit_file{false};  // kQuit seen by watch_quit_file()
 std::atomic<bool>       g_switch_pending{false};
 std::atomic<bool>       g_switching{false};
 std::mutex              g_switch_mutex;
+std::string             g_pending_chat_key;  // protected by g_switch_mutex, consumed with the wake
 std::condition_variable g_switch_cv;
 // The server runs without a model (sd_server_load --standby, patches/sdcpp/0078).
 std::atomic<bool> g_standby{false};
@@ -964,14 +965,14 @@ struct ServerPlan {
 // sets them at run time. sd-server appends to a string option given twice
 // (--backend Vulkan --backend CPU would be "Vulkan,CPU"), so a default is only
 // added when no argument names that option itself.
-bool server_plan(ServerPlan & plan, std::string & error) {
+bool server_plan(ServerPlan & plan, std::string & error, const std::string & wake_key = {}) {
     std::vector<std::string> extra  = read_lines(kServerArgs);
     const auto               active = read_lines(kModel);
     auto & entry = plan.entry;
     // A reserved start must not load a raw checkpoint or a model specified
     // only in server-args.txt. Verify the preset's adapters before GPU load.
     const bool reserved = chat::enabled();
-    if (reserved && (active.empty() || !chat_load_preset(library(), active.front(), entry))) {
+    if (reserved && (active.empty() || !chat_load_preset(library(), active.front(), entry, {}, wake_key))) {
         error = "chat requires the selected packaged Klein preset and its LoRAs";
         return false;
     }
@@ -1256,6 +1257,7 @@ void run_server() {
     if (chat::enabled()) g_switching = true;
     start_thread(serve);
 
+    std::string wake_key;
     bool first_plan = true;
     bool force_standby = false;  // a model failed to load with none to go back to
     while (!g_quit_requested && !g_server_done) {
@@ -1272,7 +1274,8 @@ void run_server() {
         }
         first_plan = false;
         const auto discovery_start = ps5sd::perf::now();
-        const bool  standby = force_standby || moving || (prepared ? plan.args.empty() : !server_plan(plan, error));
+        const bool standby = force_standby || moving || (prepared ? plan.args.empty() : !server_plan(plan, error, wake_key));
+        wake_key.clear();
         if (standby) {
             // No model yet (a fresh install), or model.txt names one that is
             // gone or does not load: the web UI without one, to fetch or pick one.
@@ -1369,6 +1372,7 @@ void run_server() {
         std::unique_lock<std::mutex> lock(g_switch_mutex);
         g_switch_cv.wait(lock, [] { return g_switch_pending || g_quit_requested || g_server_done; });
         g_switch_pending = false;
+        wake_key.swap(g_pending_chat_key);
         if (!g_quit_requested && !g_server_done) {
             std::printf("ps5sd: switching the model\n");
         }
@@ -1797,7 +1801,7 @@ class FolderWrite {
 // Makes the library entry `id` the active model and has the server started
 // again with it, once the request that asks has been answered (models/active,
 // and A1111's options). The HTTP status; the body in out.
-int ask_switch(const std::string & id, std::string & out) {
+int ask_switch(const std::string & id, std::string & out, const std::string & revision = {}) {
     chat::Gate selection;
     const bool reserved = chat::enabled();
     if (reserved && !selection.take()) {
@@ -1806,6 +1810,7 @@ int ask_switch(const std::string & id, std::string & out) {
     }
     ModelEntry  entry;
     std::string error;
+    std::string wake_key;
     if (reserved) {
         // Waking a selected preset must never write the selection back: the
         // user may have picked a different one since the client's GET.
@@ -1813,6 +1818,13 @@ int ask_switch(const std::string & id, std::string & out) {
         if (!g_standby || g_hold_standby || g_switch_pending || g_switching || !loaded_id().empty() ||
             active.empty() || id.empty() || !chat_load_preset(library(), active.front(), entry, id)) {
             out = error_json("The selected packaged Klein preset is not available in standby", "conflict");
+            return 409;
+        }
+        // Keep the accepted selection pinned until the worker has re-read it.
+        // A preset can change defaults or LoRA strength without changing id.
+        wake_key = preset_key(entry);
+        if (wake_key.empty() || (!revision.empty() && revision != preset_revision(sha256_hex(chat::visit), wake_key))) {
+            out = error_json("The selected preset changed before loading", "conflict");
             return 409;
         }
     } else if (!library().find(id, entry, error)) {
@@ -1889,6 +1901,7 @@ int ask_switch(const std::string & id, std::string & out) {
     {
         std::lock_guard<std::mutex> lock(g_switch_mutex);
         g_switching      = true;
+        g_pending_chat_key = std::move(wake_key);
         g_switch_pending = true;
     }
     g_switch_cv.notify_all();
@@ -2007,7 +2020,7 @@ bool ps5sd_chat_preset(const char * id, std::map<std::string, float> & loras) {
     if (active.empty() || active.front() != id || !loaded_chat_preset(library(), id, applied, entry)) return false;
     const auto family = model_family(entry);
     return (family == "FLUX.2 Klein 9B" || family == "FLUX.2 Klein 4B") &&
-           package_error(loaded_args()).empty() && preset_loras(entry, loras);
+           package_error(loaded_args()).empty() && preset_loras(entry, loras, family);
 }
 
 extern "C" bool ps5sd_chat_claim(const char * id) {
@@ -2648,12 +2661,13 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
             status = 200;
         }
     } else if (m == "POST" && p == "models/active") {
-        const std::string id = id_from_json(std::string(body, body_len));
+        std::string revision;
+        const std::string id = id_from_json(std::string(body, body_len), chat::enabled() ? &revision : nullptr);
         if (id.empty()) {
             out    = error_json("the body must be {\"id\": \"<model id>\"}");
             status = 400;
         } else {
-            status = ask_switch(id, out);
+            status = ask_switch(id, out, revision);
         }
     } else if (m == "GET" && p == "storage") {
         out    = storage_info_json();

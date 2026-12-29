@@ -177,12 +177,15 @@ std::string models_json(const ModelLibrary & library, const std::string & active
 // The same resolved arguments, defaults and prompt starters must still be
 // selected when the request arrives. The key stays local to the title.
 std::string preset_key(const ModelEntry & entry);
+// Only the per-visit revision is sent to Desktop. The preset key stays local.
+std::string preset_revision(const std::string & visit, const std::string & key);
 // Relative package paths and weights from the selected preset only.
-bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out);
+// Callers that just classified the model may reuse the family.
+bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out, const std::string & family = {});
 // A cold start and a wake from standby may load only the selected packaged
 // Klein preset. A wake also supplies the id previously seen by the client.
 bool chat_load_preset(const ModelLibrary & library, const std::string & selected, ModelEntry & entry,
-                      const std::string & requested = {});
+                      const std::string & requested = {}, const std::string & wake_key = {});
 bool loaded_chat_preset(const ModelLibrary & library, const std::string & id, const std::string & applied,
                         ModelEntry & entry);
 
@@ -316,7 +319,7 @@ std::string edited_image_name(const std::string & dir, long long t);
 std::string error_json(const std::string & message, const std::string & code = "");
 
 // The "id" of a POST body {"id": "..."}; empty when there is none.
-std::string id_from_json(const std::string & body);
+std::string id_from_json(const std::string & body, std::string * revision = nullptr);
 
 // The app's own settings: GET and POST /ps5sd/v1/app/settings, kept in
 // /data/PS5SD/settings.json.

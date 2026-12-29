@@ -951,8 +951,7 @@ bool chat_selection(const ModelLibrary & library, const std::string & id, ModelE
            entry.kind == "preset" && entry.id == id && unique_preset(library, id) && package_error(entry.args).empty();
 }
 
-// The Desktop 9B path needs three separate weights. Other quantizations
-// can have unfamiliar headers, so reject only positively mismatched roles.
+// Check the cached role and interface dimensions for each primary weight.
 bool chat_components(const ModelEntry & entry, const std::string & family) {
     if (family != "FLUX.2 Klein 9B") return family == "FLUX.2 Klein 4B";
     const auto files = weight_files(entry.args);
@@ -961,9 +960,7 @@ bool chat_components(const ModelEntry & entry, const std::string & family) {
         for (const auto & file : files) {
             if (file.first == "model") return false;
             if (file.first != option) continue;
-            if (found || !size_of(fs::u8path(file.second))) return false;
-            const auto part = net_part(file.second);
-            if (!part.empty() && part != role) return false;
+            if (found || !klein_9b_component(file.second, role)) return false;
             found = true;
         }
         return found;
@@ -990,7 +987,7 @@ std::string preset_key(const ModelEntry & entry) {
 
 // The web UI saves enabled adapters as percent-encoded path:multiplier
 // pairs. A missing adapter must never silently turn into a different image.
-bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out) {
+bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out, const std::string & family) {
     out.clear();
     const std::string * value = nullptr;
     for (const auto & item : entry.defaults) {
@@ -999,6 +996,7 @@ bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out) 
         value = &item.second;
     }
     if (!value) return true;
+    const bool check_9b = (family.empty() ? model_family(entry) : family) == "FLUX.2 Klein 9B";
     std::map<std::string, float> selected;
     for (size_t start = 0;;) {
         const auto end = value->find(',', start);
@@ -1038,7 +1036,9 @@ bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out) 
             }
             if (!is_checkpoint_name(name) || name.front() == '/' ||
                 fs::u8path(name).lexically_normal().generic_u8string() != name ||
-                !size_of(pkg::packaged(name, true)) || !selected.emplace(name, amount).second) return false;
+                !selected.emplace(name, amount).second) return false;
+            const auto file = pkg::packaged(name, true);
+            if (file.empty() || (check_9b ? !klein_9b_component(file.u8string(), "lora") : !size_of(file))) return false;
         }
         if (end == std::string::npos) break;
         start = end + 1;
@@ -1047,12 +1047,17 @@ bool preset_loras(const ModelEntry & entry, std::map<std::string, float> & out) 
     return true;
 }
 
+std::string preset_revision(const std::string & visit, const std::string & key) {
+    return visit.empty() || key.empty() ? std::string() : sha256_hex(visit + key);
+}
+
 bool chat_load_preset(const ModelLibrary & library, const std::string & selected, ModelEntry & entry,
-                      const std::string & requested) {
+                      const std::string & requested, const std::string & wake_key) {
     if ((!requested.empty() && selected != requested) || !chat_selection(library, selected, entry)) return false;
+    if (!wake_key.empty() && preset_key(entry) != wake_key) return false;
     const auto family = model_family(entry);
     std::map<std::string, float> adapters;
-    return chat_components(entry, family) && preset_loras(entry, adapters);
+    return chat_components(entry, family) && preset_loras(entry, adapters, family);
 }
 
 bool loaded_chat_preset(const ModelLibrary & library, const std::string & id, const std::string & applied,
@@ -1069,10 +1074,13 @@ std::string active_model_json(const ModelLibrary & library, const std::string & 
                                : loaded == active && loaded_chat_preset(library, active, applied, e))) {
         std::map<std::string, float> loras;
         const auto family = model_family(e);
-        const bool available = (!standby || chat_components(e, family)) && preset_loras(e, loras);
+        const auto revision = preset_revision(visit, standby ? preset_key(e) : applied);
+        const bool available = !revision.empty() && (!standby || chat_components(e, family)) &&
+                               preset_loras(e, loras, family);
         rows.push_back({ { "id", e.id }, { "kind", e.kind }, { "family", family },
                          { "installed", true }, { "packaged", available }, { "missing", e.missing },
                          { "preset_loras", available ? nlohmann::json(loras.size()) : nlohmann::json(nullptr) } });
+        if (available) rows.back()["preset_revision"] = revision;
     }
     return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
@@ -1518,9 +1526,17 @@ std::string error_json(const std::string & message, const std::string & code) {
     return nlohmann::json{ { "error", error } }.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-std::string id_from_json(const std::string & body) {
+std::string id_from_json(const std::string & body, std::string * revision) {
+    if (revision) revision->clear();
     const nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
     if (j.is_object() && j.contains("id") && j["id"].is_string()) {
+        if (revision && j.contains("preset_revision")) {
+            const auto & field = j.at("preset_revision");
+            if (!field.is_string()) return {};
+            const auto & value = field.get_ref<const std::string &>();
+            if (value.size() != 64 || value.find_first_not_of("0123456789ABCDEF") != std::string::npos) return {};
+            *revision = value;
+        }
         return j["id"].get<std::string>();
     }
     return {};
