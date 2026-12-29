@@ -38,8 +38,10 @@ target_include_directories(test_lora_info PRIVATE .. "${SD_DIR}/thirdparty")
 add_test(NAME lora_info COMMAND test_lora_info)
 
 # The network a model or LoRA is for, from its tensors (net_family.hpp).
+find_package(Threads REQUIRED)
 add_executable(test_net_family test_net_family.cpp ../net_family.cpp)
 target_include_directories(test_net_family PRIVATE .. "${SD_DIR}/thirdparty")
+target_link_libraries(test_net_family PRIVATE Threads::Threads)
 add_test(NAME net_family COMMAND test_net_family)
 
 # Will a run fit in memory (mem_fit.hpp).
@@ -52,7 +54,6 @@ target_include_directories(test_klein PRIVATE .. "${SD_DIR}/thirdparty")
 add_test(NAME klein COMMAND test_klein)
 
 # Standalone contract harness. It never starts the application or a server.
-find_package(Threads REQUIRED)
 add_executable(test_chat_contract test_chat_contract.cpp ../lora_info.cpp ../download_core.cpp)
 target_include_directories(test_chat_contract PRIVATE .. "${SD_DIR}/thirdparty")
 target_link_libraries(test_chat_contract PRIVATE Threads::Threads)

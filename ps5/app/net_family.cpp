@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 
 #include "json.hpp"
 
@@ -675,23 +676,36 @@ struct Seen {
 
 // A file's family, part and format, read once per path, size and modification time.
 bool seen(const std::string & path, Seen & out) {
-    static std::mutex                   mu;
-    static std::map<std::string, Seen> cache;
+    struct Entry {
+        std::mutex          mutex;
+        std::optional<Seen> value;
+    };
+    static std::mutex                   index;
+    static std::map<std::string, Entry> cache;
 
     std::error_code ec;
-    const fs::path  p    = fs::u8path(path);
-    const uint64_t  size = fs::file_size(p, ec);
-    if (ec) {
-        return false;
-    }
-    const fs::file_time_type time = fs::last_write_time(p, ec);
+    const auto p = fs::u8path(path);
+    auto size = fs::file_size(p, ec);
+    if (ec) return false;
+
+    // Map entries are never erased. Other files can be inspected while this
+    // path's first reader parses a large tokenizer.
+    Entry * entry;
     {
-        std::lock_guard<std::mutex> lock(mu);
-        const auto                  it = cache.find(path);
-        if (it != cache.end() && it->second.size == size && it->second.time == time) {
-            out = it->second;
-            return true;
-        }
+        std::lock_guard<std::mutex> lock(index);
+        entry = &cache[path];
+    }
+    std::unique_lock<std::mutex> lock(entry->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        lock.lock();
+        size = fs::file_size(p, ec);
+        if (ec) return false;
+    }
+    const auto time = fs::last_write_time(p, ec);
+    const bool dated = !ec;
+    if (dated && entry->value && entry->value->size == size && entry->value->time == time) {
+        out = *entry->value;
+        return true;
     }
     std::vector<NetTensor> tensors;
     ComfyQuant             quant;
@@ -712,8 +726,12 @@ bool seen(const std::string & path, Seen & out) {
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
         out.header.conflict = ext == ".gguf" || ext == ".safetensors" || ext == ".sft";
     }
-    std::lock_guard<std::mutex> lock(mu);
-    cache[path] = out;
+    // Never publish descriptors if the file changed during discovery.
+    if (fs::file_size(p, ec) != size || ec) return false;
+    if (dated) {
+        if (fs::last_write_time(p, ec) != time || ec) return false;
+        entry->value = out;
+    }
     return true;
 }
 

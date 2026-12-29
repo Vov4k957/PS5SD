@@ -9,13 +9,15 @@
 #include "net_family.hpp"
 #include "klein_fixtures.hpp"
 #include "ps5sd_perf.hpp"
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
-
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "json.hpp"
@@ -277,8 +279,8 @@ void test_files() {
 
     // GGUF v3: two metadata values (a string and a string array), then the tensor infos (ggml order)
     const fs::path gg = dir / "klein.gguf";
-    {
-        std::ofstream f(gg, std::ios::binary);
+    auto write_gguf = [](const fs::path & file, size_t extra) {
+        std::ofstream f(file, std::ios::binary);
         auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
         auto u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char *>(&v), 8); };
         auto str = [&](const std::string & s) { u64(s.size()); f << s; };
@@ -292,12 +294,13 @@ void test_files() {
         str("tokenizer.list");
         u32(9);
         u32(8);
-        u64(5);
+        u64(5 + extra);
         str("a");
         str("bc");
         str("");
         str(std::string(256, 'x'));
         str(std::string(257, 'y'));
+        f << std::string(extra * 8, '\0');  // empty strings in a larger tokenizer
         str("double_blocks.0.img_mlp.0.weight");
         u32(2);
         u64(3072);
@@ -310,7 +313,8 @@ void test_files() {
         u64(9216);
         u32(8);
         u64(0);
-    }
+    };
+    write_gguf(gg, 0);
     check(net_family(gg.u8string()) == "FLUX.2 Klein 4B", "GGUF file");
 
     // Exercise both discovery paths on the same freshly read header, bypassing
@@ -339,6 +343,37 @@ void test_files() {
               counters.values[perf::gguf_buffered_skips] == (on ? 5 : 0) &&
               counters.values[perf::gguf_seeks] == (on ? 1 : 6), "GGUF buffered and large skips");
     }
+    // The library and preset validation can race on a cold model. Each file
+    // version should be scanned once, independent of the order of the readers.
+    const auto cold = dir / "concurrent.gguf";
+    write_gguf(cold, 16384);
+    const auto path = cold.u8string();
+    perf::reset();
+    constexpr int readers = 8;
+    std::atomic<int> ready{0};
+    std::thread threads[readers];
+    bool good[readers]{};
+    for (int i = 0; i < readers; ++i) {
+        threads[i] = std::thread([&, i] {
+            ++ready;
+            while (ready.load() < readers) std::this_thread::yield();
+            good[i] = net_family(path) == "FLUX.2 Klein 4B" && net_precision(path) == "Q8_0";
+        });
+    }
+    for (auto & reader : threads) reader.join();
+    for (bool ok : good) check(ok, "all readers see the same GGUF");
+    auto scans = [] { return perf::snapshot().values[perf::gguf_scans]; };
+    const auto initial = scans();
+    check(initial == 1, "concurrent requests share one header scan");
+    const auto stamp = fs::last_write_time(cold);
+    std::ofstream(cold, std::ios::binary | std::ios::app).put('x');
+    fs::last_write_time(cold, stamp);
+    check(net_precision(path) == "Q8_0" && scans() == initial + 1, "size alone invalidates the cached header");
+    fs::last_write_time(cold, stamp + std::chrono::seconds(10));
+    check(net_precision(path) == "Q8_0" && scans() == initial + 2, "mtime alone invalidates the cached header");
+    fs::remove(cold);
+    check(net_family(path).empty(), "a cached model cannot outlive its file");
+
     // The title and the package tool must agree on the descriptor layout.
     for (uint32_t version : {2u, 4u}) {
         std::fstream f(gg, std::ios::binary | std::ios::in | std::ios::out);
