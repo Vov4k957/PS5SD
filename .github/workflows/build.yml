@@ -138,3 +138,68 @@ jobs:
           include-hidden-files: false
           overwrite: false
           archive: true
+
+  host:
+    if: >-
+      github.repository_id == '1484485356' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/ci/aisha-link-20261231' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Check Ubuntu tools and prepare pinned CPU sources
+        run: |
+          set -euo pipefail
+          for tool in git python3 cmake ctest make gcc g++ nproc timeout; do
+            command -v "$tool"
+          done
+          jobs=$(nproc)
+          if (( jobs > 2 )); then jobs=2; fi
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$jobs" >> "$GITHUB_ENV"
+          sd=third_party/stable-diffusion.cpp
+          git submodule update --init --checkout "$sd"
+          git -C "$sd" submodule update --init --checkout ggml thirdparty/libwebp thirdparty/libwebm
+          for patch in patches/ggml/*.patch; do
+            git -C "$sd/ggml" apply "$GITHUB_WORKSPACE/$patch"
+          done
+          for patch in patches/sdcpp/*.patch; do
+            git -C "$sd" apply "$GITHUB_WORKSPACE/$patch"
+          done
+
+      - name: Validate OpenAPI against patched routes
+        run: |
+          set -euo pipefail
+          python3 scripts/check-openapi.py
+
+      - name: Build and check the CPU CLI and server
+        run: |
+          set -euo pipefail
+          cmake -S third_party/stable-diffusion.cpp -B build/host-sd -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_LIBRARY=OFF \
+            -DSD_SERVER_BUILD_FRONTEND=OFF -DGGML_CCACHE=OFF -DSD_METAL=OFF -DGGML_METAL=OFF \
+            -DSD_VULKAN=OFF -DSD_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
+          cmake --build build/host-sd --target sd-cli sd-server
+          for bin in sd-cli sd-server; do
+            test -x "build/host-sd/bin/$bin"
+            timeout 30s "build/host-sd/bin/$bin" --help > "$RUNNER_TEMP/$bin-help.txt" 2>&1
+            test -s "$RUNNER_TEMP/$bin-help.txt"
+            sed -n '1,5p' "$RUNNER_TEMP/$bin-help.txt"
+          done
+
+      - name: Build and run mandatory host tests
+        run: |
+          set -euo pipefail
+          cmake -S ps5/app/tests -B build/host-tests -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_CCACHE=OFF -DPS5SD_NET_SMOKE=OFF \
+            -DSD_METAL=OFF -DSD_VULKAN=OFF -DSD_CUDA=OFF
+          cmake --build build/host-tests
+          ctest --test-dir build/host-tests --no-tests=error --output-on-failure
