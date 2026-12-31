@@ -57,6 +57,35 @@ jobs:
             -e PS5_OPENGL_SDK=/work/.deps/ps5-opengl-sdk -e PS5SD_FAST_CI=0 \
             -e CCACHE_DISABLE=1 -e CMAKE_BUILD_PARALLEL_LEVEL=4 \
             -v "$GITHUB_WORKSPACE:/work" -w /work ps5sd-title-check bash -euo pipefail -c '
+              # Feed only a verified archive to the pinned native dependency script.
+              zlib=.deps/src/PS5_Vulkan/.deps/native/zlib/zlib-1.3.2.tar.gz
+              expected=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
+              release=https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+              fossils=https://zlib.net/fossils/zlib-1.3.2.tar.gz
+              part=$(mktemp ./.zlib-XXXXXXXX)
+              trap "rm -f -- \"$part\"" EXIT
+              attempt=0
+              for url in "$release" "$fossils" "$release"; do
+                attempt=$((attempt + 1))
+                : > "$part"
+                rc=0
+                curl --disable --fail --silent --show-error --location --max-redirs 5 \
+                  --proto "=https" --proto-redir "=https" --connect-timeout 15 --max-time 90 \
+                  --max-filesize 4194304 --output "$part" "$url" || rc=$?
+                bytes=$(wc -c < "$part")
+                sum=$(sha256sum "$part")
+                actual=${sum%% *}
+                echo "zlib 1.3.2 $attempt/3 url=$url curl=$rc bytes=$bytes sha256=$actual"
+                if [[ $rc == 0 && $actual == "$expected" ]]; then
+                  mkdir -p "${zlib%/*}"
+                  mv -- "$part" "$zlib"
+                  trap - EXIT
+                  break
+                fi
+                echo "Rejected zlib download, expected SHA-256 $expected" >&2
+                if (( attempt == 3 )); then exit 1; fi
+                sleep "$((attempt * 2))"
+              done
               bash scripts/setup-deps.sh
               stamp=$(<.deps/src/PS5_Mesa/.git/ps5sd-patches)
               echo "PS5SD_MESA=$stamp"
