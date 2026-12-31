@@ -1,0 +1,881 @@
+diff --git a/examples/common/common.cpp b/examples/common/common.cpp
+index 9a4e9d46b6f3f29cf6b6c09f47dd5a2e0f32236b..9a22fd3081d02fd760d33d978d2aa6750f8166ad 100644
+--- a/examples/common/common.cpp
++++ b/examples/common/common.cpp
+@@ -1937,6 +1937,15 @@ static std::vector<uint8_t> decode_base64_bytes(std::string_view encoded_string)
+     return ret;
+ }
+
++bool encoded_image_fits(const std::string& input, int limit) {
++    std::string_view encoded(input);
++    if (input.size() > 512 * 1024) return false;
++    const auto comma = encoded.find(',');
++    if (comma != std::string_view::npos) encoded.remove_prefix(comma + 1);
++    auto bytes = decode_base64_bytes(encoded);
++    return image_header_fits(bytes.data(), static_cast<int>(bytes.size()), limit);
++}
++
+ bool decode_base64_image(const std::string& encoded_input,
+                          int target_channels,
+                          int expected_width,
+diff --git a/examples/common/common.h b/examples/common/common.h
+index abaef866e72424bd9ee023ff1d479b65c81c17e5..696c31013160bd2f87e3fec0020411fc4efcec2c 100644
+--- a/examples/common/common.h
++++ b/examples/common/common.h
+@@ -118,6 +118,8 @@ struct ArgOptions {
+
+ void add_log_options(ArgOptions& options, sd_log_level_t& level);
+ bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& options_list);
++bool encoded_image_fits(const std::string& input, int limit);
++
+ bool decode_base64_image(const std::string& encoded_input,
+                          int target_channels,
+                          int expected_width,
+diff --git a/examples/common/media_io.cpp b/examples/common/media_io.cpp
+index e878c889e6e4b909824941d4ad61343201dfe4ce..bc76c0324623f77fbfe8def42b8d5b37b92165c9 100644
+--- a/examples/common/media_io.cpp
++++ b/examples/common/media_io.cpp
+@@ -801,6 +801,12 @@ bool load_sd_image_from_file(sd_image_t* image,
+     return true;
+ }
+
++bool image_header_fits(const uint8_t* bytes, int len, int limit) {
++    int w = 0, h = 0, channels = 0;
++    return bytes && len > 0 && stbi_info_from_memory(bytes, len, &w, &h, &channels) &&
++           w > 0 && h > 0 && w <= limit && h <= limit && (channels == 3 || channels == 4);
++}
++
+ uint8_t* load_image_from_memory(const char* image_bytes,
+                                 int len,
+                                 int& width,
+diff --git a/examples/common/media_io.h b/examples/common/media_io.h
+index 7feb0ada254c64bde7988f1c7f16a605680e4168..06270b68e39f842c39165e39d6c78e4b531024a3 100644
+--- a/examples/common/media_io.h
++++ b/examples/common/media_io.h
+@@ -49,6 +49,8 @@ bool load_sd_image_from_file(sd_image_t* image,
+                              int expected_height  = 0,
+                              int expected_channel = 3);
+
++bool image_header_fits(const uint8_t* bytes, int len, int limit);
++
+ uint8_t* load_image_from_memory(const char* image_bytes,
+                                 int len,
+                                 int& width,
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index 444d1ebed08c8b75ea9485d870a7b8b321432716..b4e91a38d3cf72727f8663ebcb607d6710a43b1a 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -528,7 +528,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+                     generated = nullptr;
+                 }
+                 results.adopt(generated, runtime.ctx_params->lora_model_dir);
+-                if (results.count() > 0 || !run_once_more_after(&manager, job, attempt)) {
++                if (results.count() > 0 || job.img_gen.moss_edit || !run_once_more_after(&manager, job, attempt)) {
+                     break;
+                 }
+             }
+diff --git a/examples/server/routes_sdapi.cpp b/examples/server/routes_sdapi.cpp
+index 9fb58412bdf04fdb50b3506800743949ce26cd74..e4390df40d76dbfbef68ceefef1d77123b2a7acc 100644
+--- a/examples/server/routes_sdapi.cpp
++++ b/examples/server/routes_sdapi.cpp
+@@ -288,6 +288,7 @@ static bool build_sdapi_img_gen_request(const json& j,
+                                         bool img2img,
+                                         ImgGenJobRequest& request,
+                                         std::string& error_message) {
++    if (!check_moss_input(runtime, j, "extra_images", img2img, error_message)) return false;
+     const SDGenerationParams defaults = request_defaults(runtime);
+     std::string prompt          = j.value("prompt", "");
+     std::string negative_prompt = j.value("negative_prompt", "");
+@@ -467,7 +468,7 @@ static bool build_sdapi_img_gen_request(const json& j,
+     }
+
+     return parse_sdapi_adetailer(j, runtime, img2img, request, error_message) &&
+-           validate_server_img_gen_request(runtime, request, error_message);
++           prepare_server_img_gen_request(runtime, request, j, "extra_images", error_message);
+ }
+
+ static nlohmann::json prepare_info_field(const std::string& generation_info) {
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+index 27cf0999797c11bccea6e34bb965f807177468ac..f1a0b018dcbc730dc173dedd319b1adf49783ef3 100644
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -13,6 +13,7 @@
+ #include "api_error.h"
+ #include "gallery.h"
+ #include "model_catalog.h"
++#include "moss_chinoll.hpp"
+ #include "server_activity.h"
+ #include "server_hooks.h"
+ #if defined(__PROSPERO__)
+@@ -436,6 +437,12 @@ static json make_capabilities_json(ServerRuntime& runtime) {
+     };
+     result["generation_features"] = generation_features;
+ #if defined(__PROSPERO__)
++    const auto* version = sd_get_model_version_name(runtime.sd_ctx);
++    if (include_libraries && supports_img && version && std::string(version) == "MOSS-Image") {
++        result["model"]["moss_edit"] = {{"adapter", sd::moss_chinoll::filename},
++                                          {"max_photos", 4},
++                                          {"capacity_error", sd::moss_chinoll::capacity_error()}};
++    }
+     if (ps5sd::chat::enabled()) {
+         result["ps5sd_chat"] = {{"schema", 1}, {"count", 1}, {"job_prefix", "job_chat_"}};
+         result["ps5sd_chat"]["preset_loras"] = true;
+@@ -560,6 +567,7 @@ static bool parse_img_gen_request(const json& body,
+     request.gen_params = request_defaults(runtime);
+
+     const bool reserved = reserved_image_visit();
++    if (!check_moss_input(runtime, body, "ref_images", reserved, error_message)) return false;
+     if (reserved) {
+         // Match the exact dimensions advertised in make_img_gen_defaults_json.
+         const auto& d = request.gen_params;
+@@ -596,7 +604,7 @@ static bool parse_img_gen_request(const json& body,
+         error_message = "invalid generation parameters";
+         return false;
+     }
+-    return validate_server_img_gen_request(runtime, request, error_message);
++    return prepare_server_img_gen_request(runtime, request, body, "ref_images", error_message);
+ }
+
+ static bool parse_vid_gen_request(const json& body,
+diff --git a/examples/server/runtime.cpp b/examples/server/runtime.cpp
+index e10f76bf44c9d8059561ed82eb81fd2529b121fc..d109ca29a863f8549dd7379987fb7588725bca1d 100644
+--- a/examples/server/runtime.cpp
++++ b/examples/server/runtime.cpp
+@@ -14,12 +14,124 @@
+ #include "common/common.h"
+ #include "common/log.h"
+ #include "model_catalog.h"
++#include "moss_chinoll.hpp"
+
+ #include <map>
+ #include <set>
+
+ namespace fs = std::filesystem;
+
++static bool is_moss_image(const ServerRuntime& runtime) {
++    const char* version = sd_get_model_version_name(runtime.sd_ctx);
++    return version && std::strcmp(version, "MOSS-Image") == 0;
++}
++
++static bool unsupported_moss_edit(std::string& error) {
++    error = "MOSS-Image does not support reference images (ref_images, extra_images or /v1/images/edits) in this mode. "
++            "For img2img use init_image on /sdcpp/v1/img_gen or init_images on /sdapi/v1/img2img.";
++    return false;
++}
++
++// Bound allocation before decoding any of the photos. Never silently lose an invalid extra_images item.
++bool check_moss_input(const ServerRuntime& runtime, const json& body, const char* field,
++                      bool img2img, std::string& error_message) {
++    using namespace sd::moss_chinoll;
++    const auto other = std::strcmp(field, "ref_images") == 0 ? "extra_images" : "ref_images";
++    const bool marked = body.contains("ref_image_args") && body.at("ref_image_args") == mode;
++    if (!marked && !body.contains(field) && !body.contains(other)) return true;
++    if (!is_moss_image(runtime)) {
++        if (!marked) return true;
++        error_message = "MOSS-Image Edit requires the loaded MOSS-Image model";
++        return false;
++    }
++    if (body.contains(other) && !body.at(other).empty()) return unsupported_moss_edit(error_message);
++    if (!body.contains(field) || body.at(field).is_null() ||
++        (body.at(field).is_array() && body.at(field).empty()))
++        return !marked || unsupported_moss_edit(error_message);
++#if defined(__PROSPERO__) || defined(PS5SD_MOSS_CHINOLL_HOST)
++    if (img2img || body.contains("init_image") || body.contains("init_images") || body.contains("mask") ||
++        body.contains("mask_image") || body.contains("control_image") || body.contains("ip_adapter_image") ||
++        (body.contains("ref_image_args") && !marked && body.at("ref_image_args") != "") ||
++        (body.contains("repeat") && body.at("repeat") != 1))
++        return unsupported_moss_edit(error_message);
++    const auto& photos = body.at(field);
++    if (!photos.is_array() || photos.size() > 4 ||
++        !std::all_of(photos.begin(), photos.end(), [](const auto& im) {
++            return im.is_string() && encoded_image_fits(im.template get_ref<const std::string&>(), 256);
++        })) {
++        error_message = "MOSS-Image Edit requires 1-4 readable RGB photos up to 256 px and 512 KiB encoded each";
++        return false;
++    }
++    if (body.contains("lora") && (!body.at("lora").is_array() || body.at("lora").size() > 1)) {
++        error_message = "MOSS-Image Edit accepts one chinoll LoRA only. Duplicate or additional manual LoRAs are not applied";
++        return false;
++    }
++    return true;
++#else
++    return unsupported_moss_edit(error_message);
++#endif
++}
++
++// Look up the exact filename, including subdirectories. Resolve through the same
++// catalog and containment checks as a manual selection. Never pick between copies.
++static std::string chinoll_path(ServerRuntime& runtime, const std::map<std::string, float>& manual) {
++    std::vector<std::string> candidates;
++    {
++        std::lock_guard<std::mutex> lock(*runtime.lora_mutex);
++        for (const auto& entry : *runtime.lora_cache) {
++            if (fs::u8path(entry.path).filename() == sd::moss_chinoll::filename)
++                candidates.push_back(entry.path);
++        }
++    }
++    std::string selected;
++    for (const auto& key : candidates) {
++        const auto path = get_lora_full_path(runtime, key);
++        if (path.empty()) continue;
++        if (manual.count(path)) return path;
++        if (!selected.empty() && selected != path && manual.empty()) return {};
++        selected = path;
++    }
++    return selected;
++}
++
++bool prepare_server_img_gen_request(ServerRuntime& runtime, ImgGenJobRequest& request,
++                                    const json& body, const char* field, std::string& error_message) {
++    using namespace sd::moss_chinoll;
++    auto& params = request.gen_params;
++#if defined(__PROSPERO__) || defined(PS5SD_MOSS_CHINOLL_HOST)
++    if (body.contains(field) && body.at(field).is_array() && !body.at(field).empty() && is_moss_image(runtime)) {
++        if (!runtime.ctx_params || !runtime.default_gen_params || params.ref_images.size() != body.at(field).size() ||
++            params.increase_ref_index || (!params.ref_image_args.empty() && params.ref_image_args != mode) ||
++            (request.adetailer_enabled && !runtime.default_gen_params->ad_model_path.empty()))
++            return unsupported_moss_edit(error_message);
++
++        // The native route already refreshed the catalog. The SD API normally skips it without manual LoRAs.
++        if (std::strcmp(field, "extra_images") == 0 && !body.contains("lora")) refresh_lora_cache(runtime);
++        const auto path = chinoll_path(runtime, params.lora_map);
++        error_message = select_adapter(path, params.lora_map, !params.high_noise_lora_map.empty());
++        if (!error_message.empty()) return false;
++        params.ref_image_args = mode;
++        auto context = *runtime.ctx_params;
++        auto copy = params;
++        const auto c = context.to_sd_ctx_params_t();
++        const auto p = copy.to_sd_img_gen_params_t();
++        if (!p.ref_images || !valid_images(p.width, p.height, p.ref_images_count, [&](int i) { return p.ref_images[i]; })) {
++            error_message = "MOSS-Image Edit needs multiples of 16, up to 352 px per side, 67584 output pixels and 256 total reference tokens";
++            return false;
++        }
++        if (params.prompt.size() > 192 || params.negative_prompt.size() > 192) {
++            error_message = "MOSS-Image Edit limits each prompt to 192 UTF-8 bytes";
++            return false;
++        }
++        if (!compatible(c, p)) return unsupported_moss_edit(error_message);
++        error_message = platform_error(c, path.c_str(), false);
++        if (!error_message.empty()) return false;
++        request.moss_edit = true;
++    }
++#endif
++    return validate_server_img_gen_request(runtime, request, error_message);
++}
++
+ bool validate_server_img_gen_request(const ServerRuntime& runtime,
+                                      const ImgGenJobRequest& request,
+                                      std::string& error_message) {
+@@ -46,15 +158,10 @@ bool validate_server_img_gen_request(const ServerRuntime& runtime,
+             return false;
+         }
+     }
+-    // MOSS uses init_image for img2img, but does not consume reference latents.
+-    if (!params.ref_images.empty()) {
+-        const char* version = sd_get_model_version_name(runtime.sd_ctx);
+-        if (version && std::strcmp(version, "MOSS-Image") == 0) {
+-            error_message = "MOSS-Image does not support reference images (ref_images, extra_images or /v1/images/edits). "
+-                            "For img2img use init_image on /sdcpp/v1/img_gen or init_images on /sdapi/v1/img2img.";
+-            return false;
+-        }
+-    }
++    // Keep 0110 for unprepared references, including /v1/images/edits.
++    if (!request.moss_edit && (params.ref_image_args == sd::moss_chinoll::mode ||
++                               (!params.ref_images.empty() && is_moss_image(runtime))))
++        return unsupported_moss_edit(error_message);
+     if (!request.adetailer_enabled || runtime.default_gen_params->ad_model_path.empty()) {
+         return true;
+     }
+diff --git a/examples/server/runtime.h b/examples/server/runtime.h
+index f4fbb7e88ba69be86e70ec70d3ecb5a88c5565b8..2ac73fe4e724d8537ed2880ec3fb52444cb6782e 100644
+--- a/examples/server/runtime.h
++++ b/examples/server/runtime.h
+@@ -109,6 +109,7 @@ struct ImgGenJobRequest {
+     std::string preview_mode  = "none";
+     int preview_interval      = 1;
+     bool adetailer_enabled    = true;
++    bool moss_edit            = false;  // A verified, job-local reference request. Never a preset default.
+     std::vector<ServerADetailerPass> adetailer_passes;
+
+     sd_img_gen_params_t to_sd_img_gen_params_t() {
+@@ -119,6 +120,11 @@ struct ImgGenJobRequest {
+ constexpr int k_max_generation_dimension = 4096;
+ constexpr int k_max_adetailer_steps      = 100;
+
++bool check_moss_input(const ServerRuntime& runtime, const json& body, const char* field,
++                      bool img2img, std::string& error_message);
++bool prepare_server_img_gen_request(ServerRuntime& runtime, ImgGenJobRequest& request,
++                                    const json& body, const char* field, std::string& error_message);
++
+ bool validate_server_img_gen_request(const ServerRuntime& runtime,
+                                      const ImgGenJobRequest& request,
+                                      std::string& error_message);
+diff --git a/include/moss_chinoll.hpp b/include/moss_chinoll.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a23e1bca33e6ae0bc711a878fc86c8a3ffc6e2be
+--- /dev/null
++++ b/include/moss_chinoll.hpp
+@@ -0,0 +1,126 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <string>
++#include "stable-diffusion.h"
++
++namespace sd::moss_chinoll {
++    inline constexpr const char* mode = "preset=moss_chinoll";
++    inline constexpr const char* filename = "MOSS-Image-Edit-chinoll.safetensors";
++    inline constexpr uint64_t dit_bytes = 10164664656ull;
++    inline constexpr uint64_t adapter_bytes = 297382216;
++    inline bool requested(const char* args) { return args && std::strcmp(args, mode) == 0; }
++    inline bool present(const char* s) { return s && *s; }
++
++    // Called only for a MOSS request with photos. The caller owns a fresh job map.
++    inline std::string select_adapter(const std::string& path, std::map<std::string, float>& job, bool high_noise) {
++        if (path.empty())
++            return std::string("MOSS-Image Edit needs one accessible ") + filename +
++                   " in the LoRA catalog. Select it manually if there are multiple copies";
++        if (high_noise || job.size() > 1 || (!job.empty() && !job.count(path)))
++            return "MOSS-Image Edit accepts only chinoll. Manual LoRAs were not changed";
++        const float strength = job.emplace(path, 1.f).first->second;
++        if (!std::isfinite(strength) || strength <= 0.f)
++            return "MOSS-Image Edit requires an enabled chinoll LoRA with a positive strength";
++        return {};
++    }
++
++    // Only the app can check the live pool, package policy and file identity.
++    // The host test links a fixture instead. Ordinary sd.cpp keeps the 0110 refusal.
++#if defined(__PROSPERO__) || defined(PS5SD_MOSS_CHINOLL_HOST)
++    std::string platform_error(const sd_ctx_params_t& c, const char* adapter, bool verify_content);
++#if defined(__PROSPERO__)
++    std::string capacity_error();
++#endif
++#else
++    inline std::string platform_error(const sd_ctx_params_t&, const char*, bool) {
++        return "MOSS-Image Edit requires the PS5SD model and memory checks";
++    }
++#endif
++
++    template <class Size, class Hash>
++    std::string file_error(const sd_ctx_params_t& c, const char* adapter, bool verify, Size size, Hash hash) {
++        struct File { const char* path; uint64_t bytes; const char* sha256; const char* label; };
++        const File files[] = {
++            {adapter, adapter_bytes, "17a48b8c605dcffdedb92a2b887d18cf316505be90802717669fb6556098dcdf", filename},
++            {c.diffusion_model_path, dit_bytes, "c1c6489a9313199f7cf74bf65eee1ab931f14aa2ff06ba2101e8fe523ac9db98", "Human Diversity v1 BF16"},
++            {c.llm_path, 5680522464ull, "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8", "Qwen3.5-9B Q4_K_M"},
++            {c.tokenizer, 19989325, "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523", "Qwen3.5 tokenizer"},
++            {c.vae_path, 336211292, "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3", "FLUX.2 VAE"}
++        };
++        for (const auto& file : files) {
++            if (!present(file.path) || size(file.path) != file.bytes)
++                return std::string("MOSS-Image Edit missing or wrong size for ") + file.label;
++        }
++        if (verify) {
++            for (const auto& file : files) {
++                if (hash(file.path) != file.sha256)
++                    return std::string("MOSS-Image Edit SHA-256 verification failed for ") + file.label;
++            }
++        }
++        return {};
++    }
++
++    // Use the same reserve as the application's runtime LoRA guard, even when disk
++    // offloading made auto choose runtime without a quantized diffusion model.
++    inline std::string memory_error(uint64_t pool, uint64_t free, uint64_t largest, uint64_t reserve) {
++        constexpr uint64_t files = dit_bytes + adapter_bytes;
++        if (!pool || free > pool || !largest || largest > free)
++            return "MOSS-Image Edit cannot verify the free direct memory pool";
++        if (pool < files || pool - files < reserve)
++            return "MOSS-Image Edit blocked. Human Diversity BF16 and chinoll leave less than the required 4 GiB reserve";
++        if (free < files || free - files < reserve)
++            return "MOSS-Image Edit blocked. Too little free memory for the weights and run reserve";
++        // A previous img2img run needed an 884 MiB RADV heap. Do not rely on splitting it.
++        if (largest < (884ull << 20))
++            return "MOSS-Image Edit blocked. Largest free memory block below 884 MiB";
++        return {};
++    }
++
++    inline int side(int n, int longest) {
++        const double scale = std::min(1., 1024. / longest);
++        return std::max(1, static_cast<int>(std::round(n * scale / 16.))) * 16;
++    }
++
++    // Smaller than the DGL limit. One common budget across all references.
++    template <class Get>
++    bool valid_images(int width, int height, int n, Get get) {
++        if (width < 16 || height < 16 || width > 352 || height > 352 || width * height > 192 * 352 ||
++            width % 16 || height % 16 || n < 1 || n > 4) {
++            return false;
++        }
++        int tokens = 0;
++        for (int i = 0; i < n; ++i) {
++            const auto& im = get(i);
++            if (!im.data || (im.channel != 3 && im.channel != 4) ||
++                !im.width || !im.height || im.width > 256 || im.height > 256) {
++                return false;
++            }
++            const int longest = std::max(im.width, im.height);
++            tokens += side(im.width, longest) * side(im.height, longest) / 256;
++        }
++        return tokens <= 256;
++    }
++
++    inline bool compatible(const sd_ctx_params_t& c, const sd_img_gen_params_t& p) {
++        if (!requested(p.ref_image_args) || !p.ref_images || p.init_image.data || p.control_image.data ||
++            p.mask_image.data || p.ip_adapter_image.data || p.pm_params.id_images_count ||
++            present(p.pm_params.id_embed_path) || present(p.pulid_params.id_embedding_path) ||
++            p.hires.enabled || p.batch_count != 1 || p.circular_x || p.circular_y ||
++            p.cache.mode != SD_CACHE_DISABLED || p.sample_params.guidance.slg.scale != 0.f ||
++            present(p.image_preprocess.rules) || present(p.sample_params.extra_sample_args) ||
++            (p.prompt && std::strlen(p.prompt) > 192) || (p.negative_prompt && std::strlen(p.negative_prompt) > 192) ||
++            p.lora_count != 1 || !p.loras || p.loras[0].is_high_noise || !std::isfinite(p.loras[0].multiplier) ||
++            p.loras[0].multiplier <= 0.f || !present(p.loras[0].path) || !present(c.diffusion_model_path) ||
++            !present(c.llm_path) || !present(c.tokenizer) || !present(c.vae_path) ||
++            present(c.llm_vision_path) || present(c.model_path) ||
++            present(c.high_noise_diffusion_model_path) || present(c.uncond_diffusion_model_path) ||
++            present(c.taesd_path) || c.lora_apply_mode == LORA_APPLY_IMMEDIATELY) {
++            return false;
++        }
++        return valid_images(p.width, p.height, p.ref_images_count, [&](int i) { return p.ref_images[i]; });
++    }
++}  // namespace sd::moss_chinoll
+diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
+index 7d71b34f60c711f50f3a7463c2570e4789186f21..5d5b0ff436a04f16d467fe7822255f1bf99bf879 100644
+--- a/src/model/adapter/lora.hpp
++++ b/src/model/adapter/lora.hpp
+@@ -129,6 +129,32 @@ struct LoraModel : public GGMLRunner {
+         return model_manager->validate_registered_tensors();
+     }
+
++    // Only the pinned chinoll adapter: 42 x (q, k, v, o, fused up/gate, down), alpha == rank.
++    // The existing runtime LoRA path applies the correct unit scale for this exact digest.
++    bool has_chinoll_pairs() const {
++        if (lora_tensors.size() != 504 || !std::isfinite(multiplier) || multiplier <= 0.f || metadata_alpha >= 0.f) {
++            return false;
++        }
++        for (int i = 0; i < 42; ++i) {
++            const auto prefix = "lora.model.diffusion_model.layers." + std::to_string(i) + ".proj.";
++            auto has = [&](const std::string& key, int in, int out) {
++                auto it = lora_tensors.find(prefix + key);
++                return it != lora_tensors.end() && it->second && it->second->type == GGML_TYPE_BF16 &&
++                       it->second->ne[0] == in && it->second->ne[1] == out &&
++                       it->second->ne[2] == 1 && it->second->ne[3] == 1;
++            };
++            auto pair = [&](const std::string& name, int in, int out) {
++                return has(name + ".lora_down", in, 64) && has(name + ".lora_up", 64, out);
++            };
++            if (!pair("qkv.weight", 3072, 3072) || !pair("qkv.weight.1", 3072, 3072) ||
++                !pair("qkv.weight.2", 3072, 3072) || !pair("o.weight", 3072, 3072) ||
++                !pair("ffn_up_gate.weight", 3072, 16384) || !pair("ffn_down.weight", 8192, 3072)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     float scalar_value(ggml_tensor* tensor) const {
+         auto found = scalar_values.find(tensor);
+         return found != scalar_values.end() ? found->second : ggml_ext_backend_tensor_get_f32(tensor);
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+index ed20c80870b601ca0d9fc82d621284120e153a06..ea52a2468faaed12c081499ad993876887231b4b 100644
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -37,6 +37,7 @@ struct RefImageParams {
+     bool vae_center_crop               = false;
+     bool vlm_use_vae_input             = false;
+     RefImageSizeMode ref_image_size    = RefImageSizeMode::MATCH;
++    bool moss_chinoll                   = false;
+ };
+
+ const std::unordered_map<std::string, RefImageParams> REF_IMAGE_PRESETS = {
+diff --git a/src/model/diffusion/moss_image.hpp b/src/model/diffusion/moss_image.hpp
+index bcca79b89fb0bc0374dfa36afad1938958290455..c10f9663d5e93163a8f58936719c5b6f8158a808 100644
+--- a/src/model/diffusion/moss_image.hpp
++++ b/src/model/diffusion/moss_image.hpp
+@@ -95,6 +95,27 @@ namespace MOSSImage {
+         }
+     };
+
++    // Chinoll reference attention and modulation adapted from sd.cpp 2c678bcf (MIT).
++    static ggml_tensor* attend(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* pe, int64_t ref_start) {
++        const int64_t tokens = q->ne[2];
++        if (ref_start == tokens) {
++            return Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false);
++        }
++
++        const int64_t heads = q->ne[1];
++        q                   = Rope::apply_rope(ctx, q, pe, false);
++        k                   = Rope::apply_rope(ctx, k, pe, false);
++        // Image and text queries see the whole sequence. Reference queries see only references.
++        auto attention = [&](ggml_tensor* query, ggml_tensor* key, ggml_tensor* value) {
++            return ggml_ext_attention_ext(ctx, query, key, value, heads, nullptr, true, ctx->flash_attn_enabled);
++        };
++        auto body = attention(ggml_ext_slice(ctx, q, 1, 0, ref_start, false), k, v);
++        auto refs = attention(ggml_ext_slice(ctx, q, 1, ref_start, tokens, false),
++                              ggml_ext_slice(ctx, k, 1, ref_start, tokens, false),
++                              ggml_ext_slice(ctx, v, 2, ref_start, tokens, false));
++        return ggml_concat(ctx->ggml_ctx, body, refs, 1);
++    }
++
+     struct Block : public GGMLBlock {
+         MOSSImageConfig config;
+
+@@ -110,7 +131,7 @@ namespace MOSSImage {
+             blocks["proj.ffn_down"]    = std::make_shared<Linear>(config.ffn_dim, config.dim, false);
+         }
+
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::array<ggml_tensor*, 6>& mod) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::array<ggml_tensor*, 6>& mod, int64_t ref_start) {
+             auto c      = ctx->ggml_ctx;
+             auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
+             auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
+@@ -125,7 +146,7 @@ namespace MOSSImage {
+             auto q       = norm("q_norm", split(0));
+             auto k       = norm("k_norm", split(1));
+             auto v       = split(2);
+-            y            = Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false);
++            y            = attend(ctx, q, k, v, pe, ref_start);
+             y            = linear("proj.o", y);
+             y            = ggml_mul(c, y, part(2));
+             x            = ggml_add(c, x, y);
+@@ -160,7 +181,8 @@ namespace MOSSImage {
+             blocks["final_linear_video"] = std::make_shared<Linear>(config.dim, config.channels, false);
+         }
+
+-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip) {
++        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip,
++                             const std::vector<ggml_tensor*>& refs, ggml_tensor* modulation_rows) {
+             auto c            = ctx->ggml_ctx;
+             auto linear       = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
+             int64_t image_len = image->ne[0] * image->ne[1];
+@@ -172,18 +194,26 @@ namespace MOSSImage {
+             }
+             time      = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
+             auto mod  = linear("shared_block_modulation", time);
+-            auto head = linear("video_head_modulation", time);
++            auto head = linear("video_head_modulation", refs.empty() ? time : ggml_ext_slice(ctx, time, 1, 0, 1, false));
+             std::array<ggml_tensor*, 6> parts;
+             for (int i = 0; i < 6; ++i) {
+                 parts[i] = ggml_ext_slice(ctx, mod, 0, i * config.dim, (i + 1) * config.dim);
++                if (modulation_rows) {
++                    parts[i] = ggml_get_rows(c, parts[i], modulation_rows);
++                }
+                 if (ctx->graph != nullptr) {
+                     ggml_build_forward_expand(ctx->graph, parts[i]);
+                 }
+             }
+             x = ggml_concat(c, x, text, 1);
++            const int64_t ref_start = x->ne[1];
++            for (auto* ref : refs) {
++                auto projected = linear("video_embedder", DiT::patchify(ctx, ref, 1, 1));
++                x = ggml_concat(c, x, projected, 1);
++            }
+             for (int64_t i = 0; i < config.depth; ++i) {
+                 if (std::find(skip.begin(), skip.end(), i) == skip.end()) {
+-                    x = std::dynamic_pointer_cast<Block>(blocks["layers." + std::to_string(i)])->forward(ctx, x, pe, parts);
++                    x = std::dynamic_pointer_cast<Block>(blocks["layers." + std::to_string(i)])->forward(ctx, x, pe, parts, ref_start);
+                     sd::ggml_graph_cut::mark_graph_cut(x, "moss_image.layers." + std::to_string(i), "x");
+                 }
+             }
+@@ -197,6 +227,50 @@ namespace MOSSImage {
+         }
+     };
+
++    // Positions use text_start. References have an independent index starting at one.
++    static Rope::Embedding positions(int64_t h, int64_t w, int64_t nt, int64_t head_dim,
++                                     const std::vector<ggml_tensor*>& refs) {
++        Rope::Embedding embedding;
++        auto append_image = [&](int64_t height, int64_t width, float ref_index, float text_position) {
++            embedding.positions.append_image(static_cast<int>(height), static_cast<int>(width));
++            auto& region       = embedding.positions.images.back();
++            region.height_axis = 2;
++            region.width_axis  = 3;
++            for (int64_t i = 0; i < height * width; ++i) {
++                embedding.ids.push_back({ref_index, text_position,
++                                         float(i / width) - float(height - 1) / 2.f,
++                                         float(i % width) - float(width - 1) / 2.f});
++            }
++        };
++        append_image(h, w, 0.f, float(nt));
++        embedding.positions.append_tokens(nt);
++        for (int64_t i = 0; i < nt; ++i) {
++            embedding.ids.push_back({0.f, float(i), 0.f, 0.f});
++        }
++        for (size_t i = 0; i < refs.size(); ++i) {
++            append_image(refs[i]->ne[1], refs[i]->ne[0], float(i + 1), 0.f);
++        }
++        embedding.values = Rope::embed_nd(embedding.ids, 1, 10000.f, std::vector<int>(4, static_cast<int>(head_dim / 4)), embedding.layout, &embedding.frequencies);
++        return embedding;
++    }
++
++    static void timesteps(float t, int64_t freq_dim, int64_t ref_start, int64_t tokens,
++                          std::vector<float>& time_data, sd::Tensor<int32_t>& modulation_rows) {
++        const auto half = freq_dim / 2;
++        time_data.assign((tokens > ref_start ? 2 : 1) * freq_dim, 0.f);
++        for (int64_t i = 0; i < half; ++i) {
++            const double angle  = t * std::pow(10000.0, -double(i) / double(half));
++            time_data[i]        = float(std::cos(angle));
++            time_data[i + half] = float(std::sin(angle));
++        }
++        // Only reference tokens use t=0. The output head always sees the target timestep.
++        if (tokens > ref_start) {
++            std::fill_n(time_data.begin() + freq_dim, half, 1.f);
++            modulation_rows = sd::Tensor<int32_t>::zeros({tokens});
++            std::fill_n(modulation_rows.data() + ref_start, tokens - ref_start, 1);
++        }
++    }
++
+     struct MOSSImageRunner : public DiffusionModelRunner {
+         sd::PECache pe_cache_;
+         MOSSImageConfig config;
+@@ -224,43 +298,62 @@ namespace MOSSImage {
+                     skip = *extra->skip_layers;
+                 }
+             }
++            const auto* references = inputs.ref_latents;
++            if (references && !references->empty()) {
++                if (!inputs.ref_image_params.moss_chinoll || references->size() > 4) {
++                    LOG_ERROR("Unsupported MOSS reference mode or count");
++                    return {};
++                }
++                if (!inputs.context || inputs.context->dim() < 2 || inputs.context->shape()[1] > 256) {
++                    LOG_ERROR("MOSS Edit requires at most 256 text tokens per branch");
++                    return {};
++                }
++                int64_t ref_tokens = 0;
++                for (const auto& ref : *references) {
++                    if (ref.empty() || ref.dim() != 4 || ref.shape()[0] < 1 || ref.shape()[1] < 1 ||
++                        ref.shape()[0] > 16 || ref.shape()[1] > 16 || ref.shape()[2] != config.channels || ref.shape()[3] != 1) {
++                        LOG_ERROR("Invalid MOSS reference latent");
++                        return {};
++                    }
++                    ref_tokens += ref.shape()[0] * ref.shape()[1];
++                }
++                if (ref_tokens > 256) {
++                    LOG_ERROR("MOSS Edit reference budget exceeded");
++                    return {};
++                }
++            } else if (inputs.ref_image_params.moss_chinoll) {
++                LOG_ERROR("MOSS edit requested without reference latents");
++                return {};
++            }
++            sd::Tensor<int32_t> modulation_rows;
+             auto graph = [&]() {
+                 auto gf   = new_graph_custom(65536);
+                 auto x    = make_input(*inputs.x);
+                 auto text = make_input(*inputs.context);
+                 GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels && text->ne[0] == config.text_dim);
+-                int64_t h = x->ne[1], w = x->ne[0], nt = text->ne[1];
++                const auto h = x->ne[1], w = x->ne[0], nt = text->ne[1];
++                const auto ref_start = h * w + nt;
++                auto tokens          = ref_start;
+                 sd::PECacheKey pe_key("moss_image.pe");
+                 pe_key.add(h).add(w).add(nt).add(config.head_dim).add(circular_x_enabled).add(circular_y_enabled);
+-                auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+-                    Rope::Embedding embedding;
+-                    embedding.positions.append_image(static_cast<int>(h), static_cast<int>(w));
+-                    embedding.positions.images.back().height_axis = 2;
+-                    embedding.positions.images.back().width_axis  = 3;
+-                    embedding.positions.append_tokens(nt);
+-                    for (int64_t token = 0; token < h * w + nt; ++token) {
+-                        float pos[4] = {0.f, float(token - h * w), 0.f, 0.f};
+-                        if (token < h * w) {
+-                            pos[1] = float(nt);
+-                            pos[2] = float(token / w) - float(h - 1) / 2.f;
+-                            pos[3] = float(token % w) - float(w - 1) / 2.f;
+-                        }
+-                        embedding.ids.push_back({pos[0], pos[1], pos[2], pos[3]});
++                std::vector<ggml_tensor*> refs;
++                if (references) {
++                    for (const auto& ref : *references) {
++                        refs.push_back(make_input(ref));
++                        pe_key.add(ref.shape()[1]).add(ref.shape()[0]);
++                        tokens += ref.shape()[1] * ref.shape()[0];
+                     }
+-                    embedding.values = Rope::embed_nd(embedding.ids, 1, 10000.f, std::vector<int>(4, static_cast<int>(config.head_dim / 4)), embedding.layout, &embedding.frequencies);
+-                    auto values      = finish_rope_pe(std::move(embedding));
+-                    return sd::Tensor<float>({2, 2, config.head_dim / 2, h * w + nt}, std::move(values));
+-                }));
+-                time_data.resize(config.freq_dim);
+-                for (int64_t i = 0; i < config.freq_dim / 2; ++i) {
+-                    double angle                       = inputs.timesteps->values()[0] * std::pow(10000.0, -double(i) / double(config.freq_dim / 2));
+-                    time_data[i]                       = float(std::cos(angle));
+-                    time_data[i + config.freq_dim / 2] = float(std::sin(angle));
+                 }
+-                auto time = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.freq_dim, 1, 1);
++                auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
++                    auto embedding = positions(h, w, nt, config.head_dim, refs);
++                    return sd::Tensor<float>({2, 2, config.head_dim / 2, tokens}, finish_rope_pe(std::move(embedding)));
++                }));
++                timesteps(inputs.timesteps->values()[0], config.freq_dim, ref_start, tokens, time_data, modulation_rows);
++                auto rows = refs.empty() ? nullptr : make_input(modulation_rows);
++                auto time = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, config.freq_dim, refs.empty() ? 1 : 2);
+                 set_backend_tensor_data(time, time_data.data());
+                 auto ctx = get_context(gf);
+-                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip));
++                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip, refs, rows));
+                 return gf;
+             };
+             return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), inputs.x->dim());
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+index bce33210477ec2647685b848a0f4c87fef95a6ff..b9b2b0f99d46143a71cfaf369486104ba844e6ab 100644
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1835,7 +1835,8 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
+             if (starts_with(name, "down_blocks.") || starts_with(name, "up_blocks.") ||
+                 starts_with(name, "mid_block.") || starts_with(name, "conv_in.") ||
+                 starts_with(name, "conv_out.") || starts_with(name, "time_embedding.") ||
+-                starts_with(name, "conv_norm_out.")) {
++                starts_with(name, "conv_norm_out.") ||
++                (version == VERSION_MOSS_IMAGE && starts_with(name, "layers."))) {
+                 const std::string& canonical_prefix = diffuison_model_prefix_vec.front();
+                 name                                = convert_diffusion_model_name(name, canonical_prefix, version);
+                 name                                = canonical_prefix + name;
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 127f9444a1743f01e4559ad9ff986b361b1819a1..acf6b3d882effd9edd1b1edc18dd25cd733242e7 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -41,6 +41,7 @@
+ #include "extensions/generation_extension.h"
+ #include "model/adapter/ip_adapter.hpp"
+ #include "model/adapter/lora.hpp"
++#include "moss_chinoll.hpp"
+ #include "model/audio/wav2vec2.hpp"
+ #include "model/diffusion/animatediff.hpp"
+ #include "model/diffusion/control.hpp"
+@@ -2830,7 +2831,7 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                 if (is_skiplayer_step && slg_uncond) {
+                     LOG_VERBOSE("Skipping layers at uncond step %d\n", step);
+                     uncond_skip_layers = &skip_layer_guidance.layers();
+-                } else if (version == VERSION_MOSS_IMAGE) {
++                } else if (version == VERSION_MOSS_IMAGE && !ref_image_params.moss_chinoll) {
+                     uncond_skip_layers = &moss_skip_layers;
+                 }
+                 uncond_out = run_condition(uncond,
+@@ -3168,6 +3169,13 @@ std::string StableDiffusionGGML::get_default_ref_image_preset(SDVersion version)
+
+ RefImageParams StableDiffusionGGML::resolve_ref_image_params(const char* ref_image_args) const {
+     RefImageParams params;
++    if (version == VERSION_MOSS_IMAGE && sd::moss_chinoll::requested(ref_image_args)) {
++        // Both CFG branches see the same VAE latents. No placeholders or Qwen vision.
++        params.moss_chinoll            = true;
++        params.ref_index_mode          = Rope::RefIndexMode::INCREASE;
++        params.force_ref_timestep_zero = true;
++        return params;
++    }
+     std::string preset_name = get_default_ref_image_preset(version);
+     // Keys whose value was rejected. They are already reported, so per-model "no effect"
+     // warnings must not repeat them.
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index b70cb2f1521ce4ef57a25cbc2a404f1794864055..d6df9fdbcbec26ac94e227254ba3e5155c80f63e 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -10,6 +10,8 @@
+ #include "diffusion_engine.h"
+ #include "model/vae/vae.hpp"
+ #include "pipeline/image_upscale.h"
++#include "pipeline/moss_reference.hpp"
++#include "model/adapter/lora.hpp"
+ #include "request.h"
+ #include "runtime/denoiser.hpp"
+ #include "runtime/image_preprocess.h"
+@@ -365,7 +367,12 @@ namespace sd::pipeline {
+                 continue;
+             }
+             sd::Tensor<float> ref_latent;
+-            if (sd->version == VERSION_MINIMAX_H3_IMAGE) {
++            if (ref_image_params.moss_chinoll) {
++                ref_latent = sd::moss_chinoll::encode_reference(ref_images[i], [&](const sd::Tensor<float>& pixels) {
++                    return sd->encode_first_stage(pixels, true);
++                });
++                ref_images[i] = {};  // VAE only. The text encoder must not see the photo.
++            } else if (sd->version == VERSION_MINIMAX_H3_IMAGE) {
+                 ref_latent = sd->encode_first_stage(resize_h3_image_reference(ref_images[i], 2048));
+                 if (!ref_latent.empty()) {
+                     const int64_t width    = ref_latent.shape()[0];
+@@ -939,6 +946,23 @@ namespace sd::pipeline {
+             return false;
+         }
+
++        const bool moss_edit = sd->version == VERSION_MOSS_IMAGE &&
++                               (sd_img_gen_params->ref_images_count != 0 ||
++                                sd::moss_chinoll::requested(sd_img_gen_params->ref_image_args));
++        if (moss_edit) {
++            if (!sd->config_ || sd->apply_lora_immediately ||
++                !sd::moss_chinoll::compatible(sd->config_->params, *sd_img_gen_params)) {
++                LOG_ERROR("Unsupported MOSS reference request");
++                return false;
++            }
++            // Repeat the live memory check after queueing, then verify the exact files before use.
++            const auto why = sd::moss_chinoll::platform_error(sd->config_->params, sd_img_gen_params->loras[0].path, true);
++            if (!why.empty()) {
++                LOG_ERROR("%s", why.c_str());
++                return false;
++            }
++        }
++
+         sd->reset_cancel_flag();
+
+         int64_t t0            = ggml_time_ms();
+@@ -958,6 +982,14 @@ namespace sd::pipeline {
+         sd->set_flow_shift(sd_img_gen_params->sample_params.flow_shift);
+         if (!sd->apply_loras(sd_img_gen_params->loras, sd_img_gen_params->lora_count))
+             return false;
++        if (moss_edit) {
++            const auto& adapters = sd->runtime_lora_models;
++            if (adapters.size() != 1 || adapters.front().module != SDBackendModule::DIFFUSION ||
++                !adapters.front().model || !adapters.front().model->has_chinoll_pairs()) {
++                LOG_ERROR("Incomplete MOSS edit adapter");
++                return false;
++            }
++        }
+         sd->apply_circular_axes(sd_img_gen_params->circular_x, sd_img_gen_params->circular_y);
+
+         const RefImageParams ref_image_params = sd->resolve_ref_image_params(sd_img_gen_params->ref_image_args);
+diff --git a/src/pipeline/moss_reference.hpp b/src/pipeline/moss_reference.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1cbfed90294c57abd62ef9a8ef73a2cd720e615
+--- /dev/null
++++ b/src/pipeline/moss_reference.hpp
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include "core/tensor.hpp"
++#include "moss_chinoll.hpp"
++
++namespace sd::moss_chinoll {
++    // Match chinoll DGL. Keep aspect, cap the long edge, round each axis to a latent cell.
++    inline sd::Tensor<float> resize_reference(const sd::Tensor<float>& image) {
++        if (image.empty() || image.dim() != 4 || image.shape()[2] != 3 || image.shape()[3] != 1) {
++            return {};
++        }
++        const int64_t w = image.shape()[0], h = image.shape()[1];
++        if (w < 1 || h < 1) {
++            return {};
++        }
++        const int longest = static_cast<int>(std::max(w, h));
++        return sd::ops::interpolate(image, {side(static_cast<int>(w), longest), side(static_cast<int>(h), longest), 3, 1},
++                                    sd::ops::InterpolateMode::Bilinear);
++    }
++
++    template <class Encode>
++    sd::Tensor<float> encode_reference(const sd::Tensor<float>& image, Encode encode) {
++        auto resized = resize_reference(image);
++        if (resized.empty()) {
++            return {};
++        }
++        auto latent = encode(resized);
++        if (latent.empty() || latent.dim() != 4 ||
++            latent.shape()[0] != resized.shape()[0] / 16 || latent.shape()[1] != resized.shape()[1] / 16 ||
++            latent.shape()[2] != 128 || latent.shape()[3] != 1) {
++            return {};
++        }
++        return latent;
++    }
++}  // namespace sd::moss_chinoll

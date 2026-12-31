@@ -45,6 +45,10 @@ target_include_directories(test_net_family PRIVATE .. "${SD_DIR}/thirdparty")
 target_link_libraries(test_net_family PRIVATE Threads::Threads)
 add_test(NAME net_family COMMAND test_net_family)
 
+add_executable(test_moss_edit test_moss_edit.cpp)
+target_include_directories(test_moss_edit PRIVATE .. "${SD_DIR}/include")
+add_test(NAME moss_edit COMMAND test_moss_edit)
+
 # Will a run fit in memory (mem_fit.hpp).
 add_executable(test_mem_fit test_mem_fit.cpp ../mem_fit.cpp)
 target_include_directories(test_mem_fit PRIVATE .. "${SD_DIR}/thirdparty")

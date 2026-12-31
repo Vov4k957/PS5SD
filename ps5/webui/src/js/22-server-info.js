@@ -11,6 +11,7 @@
           st.useJobs = false;
           st.video = false;
           st.serverRepeat = false;
+          st.mossEdit = null;
           st.refPreset = undefined;   // the model's reference preset; undefined: the server does not tell
           if (c3 === 200 && caps) {
             var modes = caps.supported_modes || [];
@@ -22,6 +23,8 @@
             st.useJobs = hasImg || hasVid;
             st.video = hasVid && !hasImg;
             if (caps.model && typeof caps.model.ref_image_preset === 'string') st.refPreset = caps.model.ref_image_preset;
+            if (caps.model && caps.model.moss_edit && caps.model.moss_edit.adapter === MOSS_ADAPTER)
+              st.mossEdit = caps.model.moss_edit;
             st.canCancelGen = !!(caps.features && caps.features.cancel_generating);
             setUpscalers(caps.upscalers || []);
             // "repeat" on img_gen (the count next to Generate); without it the page makes the run itself

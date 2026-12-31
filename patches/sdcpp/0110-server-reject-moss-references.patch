@@ -1,0 +1,18 @@
+diff --git a/examples/server/runtime.cpp b/examples/server/runtime.cpp
+index 89e456dc3dea9330648396e7128fa4723448eab3..e10f76bf44c9d8059561ed82eb81fd2529b121fc 100644
+--- a/examples/server/runtime.cpp
++++ b/examples/server/runtime.cpp
+@@ -47,4 +47,13 @@ bool validate_server_img_gen_request(const ServerRuntime& runtime,
+         }
+     }
++    // MOSS uses init_image for img2img, but does not consume reference latents.
++    if (!params.ref_images.empty()) {
++        const char* version = sd_get_model_version_name(runtime.sd_ctx);
++        if (version && std::strcmp(version, "MOSS-Image") == 0) {
++            error_message = "MOSS-Image does not support reference images (ref_images, extra_images or /v1/images/edits). "
++                            "For img2img use init_image on /sdcpp/v1/img_gen or init_images on /sdapi/v1/img2img.";
++            return false;
++        }
++    }
+     if (!request.adetailer_enabled || runtime.default_gen_params->ad_model_path.empty()) {
+         return true;

@@ -28,6 +28,8 @@
     if (st.mdl && st.mdl.standby) { toast('No model is loaded. Pick or download one first.'); setView('models'); return; }
     if (st.mode === 'edit' && !st.init) { status('Pick a start image first, or press Edit on an image of the gallery.', true); return; }
     if (st.mode === 'guide' && !st.cn) { status('Pick a guide image first, or press Guide on an image of the gallery.', true); return; }
+    var mossError = mossEditProblem();
+    if (mossError) { status(mossError, true); return; }
     var p = readParams();
     // Random prompt for each image (09h): the ticked collections instead of the typed prompt
     var rb = randomBooks();
@@ -368,6 +370,7 @@
     var route = '/sdapi/v1/txt2img';
     if (p.req && p.req.ref) {
       body.extra_images = p.req.refs;
+      if (p.req.refArgs === 'preset=moss_chinoll') body.ref_image_args = p.req.refArgs;
       body.width = p.req.w;
       body.height = p.req.h;
     } else if (p.req) {

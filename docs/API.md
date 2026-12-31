@@ -1114,7 +1114,7 @@ curl http://<console>:7860/sdapi/v1/txt2img -d '{"prompt": "a lighthouse at dusk
 |---|---|
 | `GET /v1/models` | the models that can be loaded (not the saved presets), as `{"object": "list", "data": [{"id": "<id>"}]}` |
 | `POST /v1/images/generations` | generate; `b64_json` in the answer |
-| `POST /v1/images/edits` | image to image |
+| `POST /v1/images/edits` | every uploaded image (`image[]` or `image`) is a reference |
 
 The `model` of a request (a field of the JSON body, or of `/v1/images/edits`' form) picks the model, since
 0.9.16:
@@ -1354,9 +1354,13 @@ layout and the rest stay.
 - `/sdapi/v1/txt2img` takes the references as `extra_images`.
 - `GET /sdcpp/v1/capabilities` says whether the loaded model takes references: `model.ref_image_preset` is
   `"flux2"` for FLUX.2 and FLUX.3 Klein, `"qwen"` for Qwen Image Edit, `"fibo2"` for FIBO 2.0, and so on, and
-  `"default"` for a model that takes none. It is `null` without a model. A model with `"default"` ignores
-  the reference and makes an image of the prompt alone. The web UI offers the reference for every model
-  that has a preset of its own.
+  `"default"` for a model that takes none. It is `null` without a model. The web UI offers references
+  for models with their own preset.
+- For ordinary MOSS-Image editing, choose one start photo and leave **MOSS Edit** off.
+  [Image to image](#image-to-image-and-inpainting) takes `init_image` on `/sdcpp/v1/img_gen` or
+  `init_images` on `/sdapi/v1/img2img`. Strength and mask keep their usual behavior.
+  This path never adds an automatic adapter. For reference editing see
+  [Experimental MOSS Edit](#experimental-moss-edit).
 - A second reference goes after the first. The prompt can name them "image 1" and "image 2": "the cat from
   image 1 on the sofa of image 2". It puts a thing or a figure into a scene; it does not carry a pose over
   (see [CONSOLE.md](CONSOLE.md)).
@@ -1488,3 +1492,62 @@ and raises it at once. In Quiet, or 15 s after PS5SD stopped telling it the mode
 the console's own target back and ends. A console target under 70 °C (another payload can leave one, and the
 fan then runs loud) counts as 91 °C: `stock` is 91 and Quiet writes 91 back. The web UI's buttons are in
 Settings, under Fan.
+
+## Experimental MOSS Edit
+
+The app reports the experiment under `model.moss_edit` in `GET /sdcpp/v1/capabilities`.
+An absent field means the experiment is unavailable. A nonempty `capacity_error` blocks
+the experiment, including single-reference mode. Ordinary single-photo img2img stays available.
+The BF16 checkpoint plus the runtime adapter leave less than the required 4 GiB reserve on
+an 11,712 MiB direct memory pool. Smaller photos cannot remove that restriction.
+
+With sufficient memory, the **MOSS Edit** checkbox treats the start photo as reference 1.
+Add up to three more photos in order. The size selector applies to this edit only.
+The app sends `ref_images` to `/sdcpp/v1/img_gen` or `extra_images` to `/sdapi/v1/txt2img`.
+For MOSS, a nonempty reference list selects the experiment. `ref_image_args` may be empty
+or `preset=moss_chinoll`. No masks, init images, extra adapters, repeated jobs, ADetailer,
+hires, alternate reference modes or `/v1/images/edits`. Unsupported requests fail explicitly.
+Send one output, with sides in multiples of 16 up to 352 px and area up to 67,584 px.
+Each prompt including any preset prefix is capped at 192 UTF-8 bytes.
+Use RGB or RGBA photos up to 256 px per side and 512 KiB per encoded string.
+After rounding each side to the nearest multiple of 16 (minimum 16), all photos together
+may use up to 256 cells of 16 × 16 px. The UI applies this limit before sending the photos.
+
+Only the verified Human Diversity v1 BF16 set with Qwen3.5-9B Q4_K_M, its tokenizer and
+FLUX.2 VAE is accepted. The experiment requires the external
+[chinoll adapter](https://huggingface.co/chinoll/Moss-Image-Edit/blob/main/adapter_model.safetensors)
+under the name `MOSS-Image-Edit-chinoll.safetensors` in the LoRA catalog.
+The app adds it at strength 1 for that job only. An explicit positive strength is preserved.
+With multiple copies, select one manually. Package restrictions still apply.
+File sizes and available memory are checked before queueing. The worker checks memory
+again and verifies SHA-256 before applying the adapter. There is no fallback to text-only
+generation or automatic retry after a memory error. No weights are included.
+
+The VAE-only path uses increasing reference indices, a zero reference timestep and the
+text-start RoPE anchor on both CFG branches. It does not implement the HQ vision route.
+The reference attention and modulation adapt
+[stable-diffusion.cpp 2c678bcf](https://github.com/leejet/stable-diffusion.cpp/commit/2c678bcfe99b6977ee4266a3f602da66c7411743).
+
+~~~text
+MIT License
+
+Copyright (c) 2023 leejet
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+~~~

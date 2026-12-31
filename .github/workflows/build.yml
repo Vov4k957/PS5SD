@@ -1,4 +1,4 @@
-name: PS5SD title (01-08)
+name: PS5SD title (MOSS Edit)
 
 # One-off branch version of the existing dispatch path. Do not merge into main.
 on:
@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.repository_id == '1484485356' &&
       github.event.repository.visibility == 'public' &&
-      github.ref == 'refs/heads/ci/aisha-link-20261231' &&
+      github.ref == 'refs/heads/ci/moss-edit-20261231' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -32,7 +32,7 @@ jobs:
           # Git modes, object IDs, names and gitlinks. Exclude this workflow itself.
           inputs=$(git ls-tree -rz HEAD -- .gitmodules docker patches ps5 scripts third_party | sha256sum)
           echo "PS5SD_HEAD=$GITHUB_SHA inputs=${inputs%% *}"
-          [[ ${inputs%% *} == c79b43bbabb80c74af463295edc69682805d39e82977e9b69b86aa3281114dab ]]
+          [[ ${inputs%% *} == da323fbd67d50f38155f4add4b78165ae15727c337b4e265690fc4e9a5d10d3f ]]
           for path in .deps .ci-cache build; do
             [[ ! -e $path && ! -L $path ]] || { echo "Unexpected input: $path" >&2; exit 1; }
           done
@@ -200,7 +200,7 @@ jobs:
     if: >-
       github.repository_id == '1484485356' &&
       github.event.repository.visibility == 'public' &&
-      github.ref == 'refs/heads/ci/aisha-link-20261231' &&
+      github.ref == 'refs/heads/ci/moss-edit-20261231' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 60

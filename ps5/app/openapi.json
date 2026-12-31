@@ -4785,7 +4785,7 @@
         ],
         "operationId": "sdapiTxt2img",
         "summary": "Text to image (A1111)",
-        "description": "Generates synchronously; `images` are base64 PNG. Without `width` and `height` it makes the server's default size (the loaded preset's, or `-W`/`-H` of `server-args.txt`), 512x512 only when there is none. LoRAs go in a `lora` field, not as `<lora:name:1>` in the prompt. `extra_images` are references for FLUX.2 Klein. Behind Cloudflare, an image that takes more than 100 s fails; use `POST /sdcpp/v1/img_gen` and poll the job.",
+        "description": "Generates synchronously; `images` are base64 PNG. Without `width` and `height` it makes the server's default size (the loaded preset's, or `-W`/`-H` of `server-args.txt`), 512x512 only when there is none. LoRAs go in a `lora` field, not as `<lora:name:1>` in the prompt. `extra_images` are references for FLUX.2 Klein or MOSS Edit when the model advertises it and the memory checks pass. Behind Cloudflare, an image that takes more than 100 s fails; use `POST /sdcpp/v1/img_gen` and poll the job.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5689,7 +5689,7 @@
         ],
         "operationId": "openaiEditImage",
         "summary": "Edit an image (OpenAI)",
-        "description": "Image to image. The body is a multipart form, as OpenAI clients send it. The `model` of the form picks the model as for `/v1/images/generations`.",
+        "description": "Uploaded images are references. MOSS rejects this route. For ordinary MOSS editing use /sdapi/v1/img2img. The body is a multipart form, as OpenAI clients send it. The `model` of the form picks the model as for `/v1/images/generations`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10373,7 +10373,11 @@
             "items": {
               "type": "string"
             },
-            "description": "Reference images (base64 or data URLs) for edit by the prompt, for a model with a reference preset (`model.ref_image_preset` in the capabilities)."
+            "description": "Reference images (base64 or data URLs) for a model with a reference preset or the experimental model.moss_edit capability. For ordinary MOSS img2img use init_image without references."
+          },
+          "ref_image_args": {
+            "type": "string",
+            "description": "Optional reference options. For MOSS Edit use preset=moss_chinoll with 1 to 4 photos. See model.moss_edit and its capacity_error in capabilities."
           },
           "control_image": {
             "type": "string",
@@ -10669,7 +10673,11 @@
             "items": {
               "type": "string"
             },
-            "description": "Reference images for FLUX.2 Klein."
+            "description": "Reference images for FLUX.2 Klein or the experimental MOSS Edit mode on txt2img."
+          },
+          "ref_image_args": {
+            "type": "string",
+            "description": "Optional reference options. For MOSS Edit use preset=moss_chinoll with 1 to 4 photos. See model.moss_edit and its capacity_error in capabilities."
           },
           "enable_hr": {
             "type": "boolean"

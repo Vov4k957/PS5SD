@@ -255,6 +255,26 @@
           <p class="hint">The new part is masked and made from the prompt: say what should be there. A picture can grow to 4096 px on a side. <button type="button" class="info" data-help="help-extend" aria-label="More about extending a picture">&#9432;</button></p>
         </div>
         <label class="opt" id="init-ref-row" style="display:none"><input type="checkbox" id="init-ref" checked> Edit by the prompt: say what to change, the rest of the picture stays</label>
+        <div id="moss-edit-row" style="display:none">
+          <label class="opt"><input type="checkbox" id="moss-edit" autocomplete="off"> MOSS Edit with 1–4 photos</label>
+          <p class="hint" id="moss-edit-note" role="status"></p>
+          <div id="moss-photos" style="display:none">
+            <label>Output for this edit
+              <select id="moss-size">
+                <option value="128x128">128 × 128</option>
+                <option value="192x352">192 × 352</option>
+                <option value="352x192">352 × 192</option>
+                <option value="256x256">256 × 256</option>
+              </select>
+            </label>
+            <div class="initbtns">
+              <button type="button" id="moss-pick">Add photos</button>
+              <button type="button" id="moss-clear">Remove extra photos</button>
+            </div>
+            <input id="moss-files" type="file" accept="image/*" multiple style="display:none">
+            <div id="moss-list" aria-live="polite"></div>
+          </div>
+        </div>
         <div id="init2-sect" style="display:none">
           <div class="initbar" id="init2-bar">
             <button type="button" id="init2-pick">Second picture (optional)</button>

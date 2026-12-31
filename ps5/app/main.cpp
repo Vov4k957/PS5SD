@@ -101,6 +101,7 @@ extern "C" bool ps5sd_weights_trim(bool idle_only);
 #include "models.hpp"
 #include "json.hpp"
 #include "mem_fit.hpp"
+#include "moss_chinoll.hpp"
 #include "server_hooks.h"
 #include "stable-diffusion.h"
 #include "version.hpp"
@@ -2010,6 +2011,15 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
         if (perf::flag("PS5SD_PKG_ONLY") && (!pkg::inside(files.back(), true) || !regular_file_bytes(files.back()))) {
             return "PS5SD_PKG_ONLY requires all selected LoRAs in /app0/loras/";
         }
+        // A manual selection of the same adapter must not evade the disk-backend reserve.
+        if (std::filesystem::path(files.back()).filename() == sd::moss_chinoll::filename) {
+            const auto weights = model_weights(args);
+            if (weights.disk && regular_file_bytes(weights.file) == sd::moss_chinoll::dit_bytes &&
+                net_family(weights.file) == "MOSS-Image") {
+                const auto why = sd::moss_chinoll::capacity_error();
+                if (!why.empty()) return why;
+            }
+        }
     }
     std::vector<std::string> unreadable;
     const std::string        why = lora_memory_check(args, files, (uint64_t) sceKernelGetDirectMemorySize(),
@@ -2022,6 +2032,30 @@ std::string lora_memory_refusal(const std::vector<std::string> & loras, bool res
 }
 
 }  // namespace
+
+// MOSS Edit is job-local. Never change preset LoRAs or merge into the live model.
+std::string sd::moss_chinoll::capacity_error() {
+    // Report only static capacity here. Live availability is checked by /fit and before every edit.
+    const auto pool = sceKernelGetDirectMemorySize();
+    return memory_error(pool, pool, pool, ps5sd::kRunReserve);
+}
+
+std::string sd::moss_chinoll::platform_error(const sd_ctx_params_t & c, const char * adapter, bool verify_content) {
+    if (!present(adapter) || (ps5sd::perf::flag("PS5SD_PKG_ONLY") && !ps5sd::pkg::inside(adapter, true)))
+        return "MOSS-Image Edit requires a permitted chinoll LoRA in the selected LoRA directory";
+    const auto pool = sceKernelGetDirectMemorySize();
+    const auto free = pool_free(pool);
+    auto why = memory_error(pool, free.total, free.largest, ps5sd::kRunReserve);
+    if (!why.empty()) return why;
+    why = lora_memory_refusal({adapter}, true);
+    if (!why.empty()) return why;
+    return file_error(c, adapter, verify_content, regular_file_bytes, [](const char * path) {
+        std::string hex, error;
+        if (!ps5sd::sha256_file(path, hex, error, [] { return g_quit_requested || g_switch_pending; }))
+            return std::string{};
+        return hex;
+    });
+}
 
 bool ps5sd_chat_preset(const char * id, std::map<std::string, float> & loras, const std::string & revision) {
     std::string applied;
@@ -2952,7 +2986,10 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
             q.largest_ok         = g_largest_ok;
             q.other_model_before = g_model_loads > 1;
             // LoRAs that leave too little memory: the run would not start (sd_activity_job_allowed)
-            const std::string lora_why = lora_memory_refusal(q.loras, false);
+            std::string lora_why = lora_memory_refusal(q.loras, false);
+            if (lora_why.empty() && q.family == "MOSS-Image" && q.references > 0) {
+                lora_why = sd::moss_chinoll::memory_error(q.pool_bytes, q.pool_free, q.largest_free, kRunReserve);
+            }
             out    = fit_json(q, lora_why.empty() ? check_fit(q) : FitAnswer{ "too_big", lora_why });
             status = 200;
         }

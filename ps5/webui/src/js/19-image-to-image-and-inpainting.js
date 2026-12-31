@@ -73,8 +73,120 @@
     if (typeof st.refPreset === 'string') return st.refPreset;
     return /^FLUX\.[23]/.test(loadedFamily()) ? 'flux2' : 'default';
   }
-  function refCapable() { return refPreset() !== 'default'; }
-  function refEdit() { return !!st.init && refCapable() && $('init-ref').checked; }
+  // Keep the MOSS opt-in and photo list separate from Klein's reference toggle and second image.
+  var MOSS_ADAPTER = 'MOSS-Image-Edit-chinoll.safetensors';
+  var mossPhotos = [], mossEpoch = 0, mossLoading = false, mossOwner = null, mossPreset = '';
+  function mossAvailable() {
+    return !!(st.mossEdit && st.mdl && !st.mdl.standby && !st.video && loadedFamily() === 'MOSS-Image');
+  }
+  function mossEditing() {
+    return !!st.init && mossAvailable() && $('moss-edit').checked;
+  }
+  function refCapable() { return refPreset() !== 'default' && loadedFamily() !== 'MOSS-Image'; }
+  function refEdit() { return mossEditing() || (!!st.init && refCapable() && $('init-ref').checked); }
+  function mossSize() {
+    var xy = $('moss-size').value.split('x');
+    return { w: Number(xy[0]), h: Number(xy[1]) };
+  }
+  function clearMossPhotos() {
+    mossEpoch++;
+    mossLoading = false;
+    mossPhotos = [];
+    $('moss-files').value = '';
+  }
+  function addMossPhotos(files) {
+    if (!mossEditing() || !files.length || mossLoading) return;
+    if (files.length + mossPhotos.length > 3) { toast('MOSS Edit takes the start photo and up to three more.', 6000); return; }
+    var epoch = ++mossEpoch, added = [];
+    mossLoading = true;
+    drawInit();
+    function failed() {
+      if (epoch !== mossEpoch) return;
+      mossLoading = false;
+      drawInit();
+      toast('Could not read all the selected photos. No new photos were added.', 6000);
+    }
+    function next() {
+      if (epoch !== mossEpoch || !mossEditing()) return;
+      if (added.length === files.length) {
+        mossPhotos = mossPhotos.concat(added);
+        mossLoading = false;
+        drawInit();
+        return;
+      }
+      var file = files[added.length], r = new FileReader();
+      r.onerror = r.onabort = failed;
+      r.onload = function () {
+        if (epoch !== mossEpoch) return;
+        var image = new Image();
+        image.onerror = failed;
+        image.onload = function () {
+          if (epoch !== mossEpoch) return;
+          var w = image.naturalWidth, h = image.naturalHeight;
+          if (!w || !h) { failed(); return; }
+          var k = Math.min(1, 256 / Math.max(w, h));
+          var c = canvasOf(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+          c.getContext('2d').drawImage(image, 0, 0, c.width, c.height);
+          added.push(c);
+          next();
+        };
+        image.src = r.result;
+      };
+      r.readAsDataURL(file);
+    }
+    next();
+  }
+
+  function drawMossPhotos() {
+    var available = !!st.init && mossAvailable(), id = available ? st.mdl.loaded : '';
+    var toggle = $('moss-edit'), blocked = available && (st.mossEdit.capacity_error ||
+      (st.init.mask ? 'Remove the mask before switching to reference editing.' : ''));
+    if (!available || blocked || mossOwner !== st.init || id !== mossPreset) {
+      toggle.checked = false;
+      clearMossPhotos();
+    }
+    mossOwner = available ? st.init : null;
+    mossPreset = id;
+    toggle.disabled = !!blocked;
+    show('moss-edit-row', available);
+    show('moss-photos', available && toggle.checked);
+    text($('moss-edit-note'), !available ? '' : blocked ||
+      'Requires ' + MOSS_ADAPTER + ' in LoRAs. It is added only for this edit. A manual selection keeps its strength.');
+    var list = $('moss-list');
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (!available || !toggle.checked) return;
+    $('moss-pick').disabled = mossLoading || mossPhotos.length === 3;
+    $('moss-clear').disabled = !mossLoading && !mossPhotos.length;
+    text($('moss-pick'), mossLoading ? 'Reading photos…' : 'Add photos');
+    mossPhotos.forEach(function (photo, index) {
+      var row = document.createElement('div'), thumb = document.createElement('img'), remove = document.createElement('button');
+      row.className = 'initrow';
+      thumb.src = photo.toDataURL('image/png');
+      thumb.alt = 'Photo ' + (index + 2);
+      remove.type = 'button';
+      remove.disabled = mossLoading;
+      text(remove, 'Remove photo ' + (index + 2));
+      remove.onclick = function () { mossPhotos.splice(index, 1); drawInit(); };
+      row.appendChild(thumb);
+      row.appendChild(remove);
+      list.appendChild(row);
+    });
+  }
+
+  function mossEditProblem() {
+    if (st.mode !== 'edit' || !mossEditing()) return '';
+    if (st.mossEdit.capacity_error) return st.mossEdit.capacity_error;
+    if (mossLoading) return 'Wait for the photos to finish loading.';
+    if (runCount() !== 1) return 'Choose one image for MOSS Edit.';
+    for (var n = 0; n < loraSel.length; ++n) {
+      var lora = loraSel[n], chinoll = lora.path.split('/').pop() === MOSS_ADAPTER;
+      if (chinoll && (lora.off || !(lora.m > 0) || !loraKnown(lora.path)))
+        return 'The selected chinoll LoRA is disabled or missing. Check its manual settings.';
+      if (!chinoll && !lora.off && lora.m !== 0)
+        return 'This MOSS Edit mode accepts only chinoll. Other manual LoRAs are still selected.';
+    }
+    return '';
+  }
 
   // The second picture {canvas, name}, as the start image is, without a size of its own.
   function setInit2(src, name) {
@@ -115,6 +227,15 @@
   // FLUX.2 takes the cropped first picture and the whole second picture, each
   // at most REF_SIDE and never enlarged. Other presets use the output area.
   function refLayout(f) {
+    if (mossEditing()) {
+      var photos = [st.init.canvas].concat(mossPhotos);
+      var side = [0, 256, 176, 144, 128][photos.length];
+      return { moss: true, parts: photos.map(function (src) {
+        var k = Math.min(1, side / Math.max(src.width, src.height));
+        function round(n) { return Math.max(1, Math.round(n * k / 16)) * 16; }
+        return { src: src, box: { x: 0, y: 0, w: src.width, h: src.height }, w: round(src.width), h: round(src.height) };
+      }) };
+    }
     var small = refPreset() === 'flux2', first = st.init.canvas;
     var box = centredBox(first.width, first.height, f.w, f.h);
     function scaled(src, region) {
@@ -196,11 +317,21 @@
     var types = cd.types || [];
     for (var i = 0; field && i < types.length; i++) if (types[i] === 'text/plain') return;
     e.preventDefault();
+    if (mossEditing() && st.mode === 'edit') { addMossPhotos([f]); return; }
     var two = !!st.init && !st.init2 && !st.video && refEdit();
     readPicture(f, two ? setInit2 : setInit);
   }
 
   function initDropAndPaste() {
+    $('moss-edit').onchange = function () { if (!this.checked) clearMossPhotos(); drawInit(); };
+    $('moss-pick').onclick = function () { $('moss-files').click(); };
+    $('moss-files').onchange = function () {
+      var files = Array.prototype.slice.call(this.files || []);
+      this.value = '';
+      addMossPhotos(files);
+    };
+    $('moss-clear').onclick = function () { clearMossPhotos(); drawInit(); };
+    dropTarget($('moss-photos'), function (f) { addMossPhotos([f]); });
     dropTarget($('init-bar'), function (f) { readPicture(f, setInit); });
     dropTarget($('init-box'), function (f) { readPicture(f, setInit); });
     dropTarget($('init2-sect'), function (f) { readPicture(f, setInit2); });
@@ -333,6 +464,7 @@
   initExtend();
 
   function drawInit() {
+    drawMossPhotos();
     var i = st.init, ref = refEdit();
     show('init-box', !!i);
     show('init-bar', !i, 'flex');
@@ -353,9 +485,9 @@
         : 'no mask: the whole image changes'));
       text($('init-mask'), i.mask ? 'Edit the mask' : 'Paint a mask');
       show('init-ref-row', refCapable(), 'flex');
-      var i2 = st.init2;
-      show('init2-sect', ref);
-      show('init2-bar', ref && !i2, 'flex');
+      var i2 = !mossEditing() && st.init2;
+      show('init2-sect', ref && !mossEditing());
+      show('init2-bar', ref && !mossEditing() && !i2, 'flex');
       show('init2-box', ref && !!i2);
       if (ref && i2) {
         var k2 = Math.min(1, 240 / Math.max(i2.canvas.width, i2.canvas.height));
@@ -370,7 +502,9 @@
       if (ref) show('ext-box', false);
       show('ext-undo', i.undo.length > 0, 'inline-block');
       show('init-crop-row', !!i.mask && !ref, 'flex');
-      text($('init-hint'), ref
+      text($('init-hint'), mossEditing()
+        ? 'The start image is photo 1. Describe the change using the photo numbers. Each prompt can use up to 192 UTF-8 bytes.'
+        : ref
         ? 'Say what to change, for example "the same house in winter, snow on the roof". The layout and the rest stay. ' +
           'The prompt can name the pictures "image 1" and "image 2", for example "the cat from image 1 on the sofa of image 2". ' +
           'It takes about one and a half to two times as long as an image of its own, and a second picture adds to it.'
@@ -617,7 +751,8 @@
       // Both generation APIs use only refs in this mode. Do not first
       // allocate and encode a separate output-sized img2img canvas.
       var layout = refLayout(f);
-      return { init: null, refs: layout.parts.map(refPicture), refArgs: layout.small ? 'resize_before_vae=false' : '',
+      if (layout.moss) { var size = mossSize(); gw = size.w; gh = size.h; }
+      return { init: null, refs: layout.parts.map(refPicture), refArgs: layout.moss ? 'preset=moss_chinoll' : layout.small ? 'resize_before_vae=false' : '',
         mask: null, soft: null, w: gw, h: gh, box: layout.parts[0].box, crop: false, source: i.canvas, ref: true };
     }
     var crop = !!(i.mask && $('init-crop').checked);

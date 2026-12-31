@@ -216,6 +216,11 @@ void test_others() {
         lora(moss_lora, "diffusion_model.blocks." + std::to_string(i) + ".proj.ffn_down", 8192, 3072);
     }
     is(moss_lora, "MOSS-Image", "MOSS-Image LoRA");
+    T chinoll = { { "layers.0.proj.ffn_up_gate.lora_B", { 16384, 64 }, "BF16" },
+                  { "layers.0.proj.ffn_down.lora_A", { 64, 8192 }, "BF16" } };
+    is(chinoll, "MOSS-Image", "MOSS-Image Edit raw chinoll keys");
+    chinoll.front().shape[0] = 8192;
+    is(chinoll, "", "wrong width is not enough to identify chinoll");
     T moss_kohya;
     lora(moss_kohya, "lora_unet_blocks_3_proj_ffn_up_gate", 3072, 16384);
     is(moss_kohya, "MOSS-Image", "MOSS-Image LoRA, kohya underscores");

@@ -335,9 +335,17 @@ std::string net_family_of(const std::vector<NetTensor> & tensors) {
     bool    flux3 = false, bfl_double = false, sd3 = false, wan = false, zimage = false, unet = false, moss = false,
             krea2 = false, anima = false;
     int64_t hidden = 0, mlp = 0, linear1 = 0, wan_dim = 0, context = 0;
+    bool moss_gate = false, moss_down = false;
     for (const NetTensor & t : tensors) {
         const Key key = key_of(t.name);
         if (key.role == Role::other) {
+            // Chinoll stores layers.N.proj.*.lora_A/B without a trailing .weight.
+            // Family hints only. These are not authorization to run an edit.
+            if (t.shape.size() == 2 && t.dtype == "BF16") {
+                const auto part = after_index(key.k, "layers.");
+                if (part == "proj.ffn.up.gate.lora.b" && t.shape[0] == 16384 && t.shape[1] == 64) moss_gate = true;
+                if (part == "proj.ffn.down.lora.a" && t.shape[0] == 64 && t.shape[1] == 8192) moss_down = true;
+            }
             continue;
         }
         const std::string & k = key.k;
@@ -399,7 +407,7 @@ std::string net_family_of(const std::vector<NetTensor> & tensors) {
         }
     }
 
-    if (moss) {
+    if (moss || (moss_gate && moss_down)) {
         return "MOSS-Image";
     }
     if (krea2) {

@@ -13,7 +13,8 @@
     if (!st.video && st.mode === 'guide' && !!st.cn && !!st.cnModel) body.control = true;
     if (!st.video && st.mode === 'edit' && st.init) {
       if (refEdit()) {
-        var parts = refLayout(f).parts;
+        var layout = refLayout(f), parts = layout.parts;
+        if (layout.moss) { var size = mossSize(); body.width = size.w; body.height = size.h; }
         body.reference_count = parts.length;
         body.reference_pixels = 0;
         for (var n = 0; n < parts.length; n++) body.reference_pixels += parts[n].w * parts[n].h;
@@ -21,6 +22,7 @@
     }
     // LoRAs that stay next to the weights may leave too little memory: such a run does not start
     var lb = loraBody(f);
+    if (body.reference_count && mossEditing() && !lb.length) lb.push({ path: MOSS_ADAPTER, multiplier: 1 });
     if (lb.length) body.lora = lb;
     return body;
   }
