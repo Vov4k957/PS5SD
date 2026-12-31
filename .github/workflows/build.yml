@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, re, shutil, zipfile
+          import json, os, re, zipfile
           from pathlib import Path
 
           tid = "PPSA99576"
@@ -116,14 +116,42 @@ jobs:
           param = (src / "sce_sys/param.json").read_bytes()
           if param != Path("ps5/app/sce_sys/param.json").read_bytes() or json.loads(param)["titleId"] != tid:
               raise SystemExit("Wrong title metadata")
+          # mbedTLS 3.6.7 pk_internal.h defines four pairs of NUL-terminated
+          # parser strings. A PEM block with a body must still fail, including in eboot.
+          pem = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+          known = {b"-----BEGIN " + kind + b"PRIVATE KEY-----"
+                   for kind in (b"", b"RSA ", b"EC ", b"ENCRYPTED ")}
+
+          def scan(name, data):
+              def reject(rule):
+                  raise SystemExit(f"Private content detected in {name} ({rule})")
+
+              if re.search(rb"github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{36,}", data):
+                  reject("token")
+              if re.search(rb"[A-Za-z]:[\\/]Users[\\/][^\\/\x00]+[\\/]", data):
+                  reject("user path")
+              seen = set()
+              for match in pem.finditer(data):
+                  label = match.group()
+                  start, end = match.span()
+                  if (name != "eboot.bin" or not data.startswith(b"\x4f\x15\x3d\x1d")
+                          or label not in known or label in seen or not start
+                          or data[start - 1] != 0 or data[end:end + 1] != b"\0"
+                          or data.count(b"\0" + label.replace(b"BEGIN", b"END") + b"\0") != 1):
+                      reject("PEM")
+                  seen.add(label)
+              if seen and seen != known:
+                  reject("incomplete PEM parser strings")
+              if seen:
+                  print("PS5SD_TITLE_PEM_LITERALS_OK", name, len(seen))
+
           stage.mkdir()
           for name in sorted(files):
               data = (src / name).read_bytes()
-              if re.search(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{36,}|[A-Za-z]:[\\/]Users[\\/][^\\/\x00]+[\\/]", data):
-                  raise SystemExit("Private content detected")
+              scan(name, data)
               out = stage / tid / name
               out.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(src / name, out)
+              out.write_bytes(data)
           check(stage / tid, files)
           print("PS5SD_TITLE_ALLOWLIST_OK", tid, len(files))
           PY
