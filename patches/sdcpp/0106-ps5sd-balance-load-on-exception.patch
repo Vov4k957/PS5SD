@@ -1,0 +1,221 @@
+diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
+--- a/examples/server/async_jobs.h
++++ b/examples/server/async_jobs.h
+@@ -120,6 +120,7 @@
+     std::deque<std::string> queue;
+     uint64_t next_id              = 0;
+     bool stop                     = false;
++    bool awaiting_model           = false;  // under mutex, until recovery or explicit standby
+     size_t max_pending_jobs       = 64;
+     int64_t completed_ttl_seconds = 600;
+     int64_t failed_ttl_seconds    = 600;
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -785,7 +785,9 @@
+         std::shared_ptr<AsyncGenerationJob> job;
+         {
+             std::unique_lock<std::mutex> lock(manager.mutex);
+-            manager.cv.wait(lock, [&]() { return manager.stop || !manager.queue.empty(); });
++            manager.cv.wait(lock, [&]() {
++                return manager.stop || (!manager.awaiting_model && !manager.queue.empty());
++            });
+
+             if (manager.stop && manager.queue.empty()) {
+                 break;
+@@ -801,7 +803,8 @@
+         {
+             std::unique_lock<std::mutex> lock(manager.mutex);
+             purge_expired_jobs(manager);
+-            if (manager.queue.empty()) {
++            // A switch may have failed while we waited for the model lock.
++            if (manager.queue.empty() || (manager.awaiting_model && !manager.stop)) {
+                 continue;
+             }
+
+diff --git a/examples/server/main.cpp b/examples/server/main.cpp
+--- a/examples/server/main.cpp
++++ b/examples/server/main.cpp
+@@ -339,24 +339,29 @@
+     }
+ }
+
++// Called before publication or with g_model_mutex exclusive. No status allocation.
++static void reset_model(ServerRuntime& rt, ModelSlot& slot) {
++    {
++        std::lock_guard<std::mutex> lock(g_ctx_pointer_mutex);
++        rt.sd_ctx = nullptr;
++    }
++#if defined(__PROSPERO__)
++    const bool replacing = slot.ctx != nullptr;
++    if (replacing) ps5sd_frag_reset_v1(false);
++#endif
++    slot.ctx.reset();
++#if defined(__PROSPERO__)
++    if (replacing) ps5sd_frag_reset_v1(true);
++#endif
++}
++
+ // Loads the model that ctx_params name into slot, after the one there is freed
+ // (both take from the console's one memory pool). g_model_mutex is held alone.
+ static bool load_model(ServerRuntime& rt,
+                        ModelSlot& slot,
+                        std::unique_ptr<SDContextParams> ctx_params,
+                        std::unique_ptr<SDGenerationParams> gen_params) {
+-    {
+-        std::lock_guard<std::mutex> lock(g_ctx_pointer_mutex);
+-        rt.sd_ctx = nullptr;
+-    }
+-#if defined(__PROSPERO__)
+-    const bool replacing = slot.ctx != nullptr;
+-    if (replacing) ps5sd_frag_reset_v1(false);
+-#endif
+-    slot.ctx.reset();
+-#if defined(__PROSPERO__)
+-    if (replacing) ps5sd_frag_reset_v1(true);
+-#endif
++    reset_model(rt, slot);
+     if (ctx_params == nullptr) {
+         note_model_status(rt);
+         return true;  // --standby: no model
+@@ -398,7 +403,7 @@
+     return true;
+ }
+
+-extern "C" int sd_server_load(int argc, char** argv_in) {
++extern "C" int sd_server_load(int argc, char** argv_in) try {
+     const char** argv  = const_cast<const char**>(argv_in);
+     const bool standby = argc > 1 && std::string(argv[1]) == "--standby";
+     std::unique_ptr<SDContextParams> ctx_params;
+@@ -418,26 +423,55 @@
+     {
+         std::unique_lock<std::mutex> lock(g_serving_mutex);
+         g_serving_cv.wait(lock, [] { return g_serving != nullptr || g_serving_ended || g_sd_server_stop; });
+-        if (g_serving == nullptr) {
++        if (g_serving == nullptr || g_sd_server_stop) {
+             return 1;
+         }
+         rt   = g_serving;
+         slot = g_serving_slot;
+         g_loads_running++;
+     }
+-    bool ok;
++    // One release per admitted load, including unwinding. Drop the model
++    // and job locks before acquiring g_serving_mutex again.
++    struct FinishLoad {
++        ~FinishLoad() {
++            {
++                std::lock_guard<std::mutex> lock(g_serving_mutex);
++                --g_loads_running;
++            }
++            g_serving_cv.notify_all();
++        }
++    } finish;
++
++    bool ok = false;
+     {
+         std::unique_lock<std::shared_mutex> model(g_model_mutex);
+-        ok = load_model(*rt, *slot, std::move(ctx_params), std::move(gen_params));
+-    }
+-    LOG_INFO("%s\n", standby ? "no model loaded (standby)" : ok ? "model loaded" : "the model did not load");
+-    {
+-        std::lock_guard<std::mutex> lock(g_serving_mutex);
+-        g_loads_running--;
+-    }
+-    g_serving_cv.notify_all();
+-    sd_events_notify();
++        try {
++            ok = load_model(*rt, *slot, std::move(ctx_params), std::move(gen_params));
++        } catch (...) {
++            // Status construction can throw even after publishing the pointer.
++            reset_model(*rt, *slot);
++            std::fputs("sd_server_load: model load threw\n", stderr);
++        }
++        // The app retries the previous model or explicitly enters standby.
++        // Do not dequeue against the empty slot between those two calls.
++        auto& jobs = *rt->async_job_manager;
++        {
++            std::lock_guard<std::mutex> lock(jobs.mutex);
++            jobs.awaiting_model = !ok;
++        }
++        jobs.cv.notify_all();
++    }
++    try {
++        sd_events_notify();
++        LOG_INFO("%s\n", !ok ? "the model did not load" : standby ? "no model loaded (standby)" : "model loaded");
++    } catch (...) {
++        // Reporting must not undo a successful switch.
++        std::fputs("sd_server_load: reporting failed\n", stderr);
++    }
+     return ok ? 0 : 1;
++} catch (...) {
++    std::fputs("sd_server_load: load request failed\n", stderr);
++    return 1;
+ }
+
+ // PS5SD: the jobs that are queued or generating, 0 while no server runs. The
+@@ -453,9 +487,12 @@
+ }
+
+ extern "C" void sd_server_terminate(void) {
+-    g_sd_server_stop = true;
++    {
++        std::lock_guard<std::mutex> lock(g_serving_mutex);
++        g_sd_server_stop = true;
++    }
++    g_serving_cv.notify_all();
+     sd_events_stop(true);
+-    g_serving_cv.notify_all();
+     httplib::Server* svr = g_sd_server_svr.load();
+     if (svr != nullptr) {
+         svr->stop();
+@@ -557,20 +594,26 @@
+         &g_model_mutex,
+     };
+
+-    if (!standby && (!runtime.ctx_params->model_path.empty() || !runtime.ctx_params->diffusion_model_path.empty())) {
+-        // the model before the port: a plain sd-server stops at once on a bad one
+-        std::unique_ptr<SDContextParams> ctx_params     = std::move(slot.ctx_params);
+-        std::unique_ptr<SDGenerationParams> gen_params = std::move(slot.gen_params);
+-        slot.ctx_params                                = std::make_unique<SDContextParams>();
+-        slot.gen_params                                = std::make_unique<SDGenerationParams>();
+-        std::unique_lock<std::shared_mutex> model(g_model_mutex);
+-        if (!load_model(runtime, slot, std::move(ctx_params), std::move(gen_params))) {
+-            return stopped(1);
+-        }
+-    } else {
+-        LOG_INFO("standby, no model\n");
+-        std::unique_lock<std::shared_mutex> model(g_model_mutex);
+-        note_model_status(runtime);
++    try {
++        if (!standby && (!runtime.ctx_params->model_path.empty() || !runtime.ctx_params->diffusion_model_path.empty())) {
++            // the model before the port: a plain sd-server stops at once on a bad one
++            std::unique_ptr<SDContextParams> ctx_params     = std::move(slot.ctx_params);
++            std::unique_ptr<SDGenerationParams> gen_params = std::move(slot.gen_params);
++            slot.ctx_params                                = std::make_unique<SDContextParams>();
++            slot.gen_params                                = std::make_unique<SDGenerationParams>();
++            std::unique_lock<std::shared_mutex> model(g_model_mutex);
++            if (!load_model(runtime, slot, std::move(ctx_params), std::move(gen_params))) {
++                return stopped(1);
++            }
++        } else {
++            LOG_INFO("standby, no model\n");
++            std::unique_lock<std::shared_mutex> model(g_model_mutex);
++            note_model_status(runtime);
++        }
++    } catch (...) {
++        reset_model(runtime, slot);
++        std::fputs("sd_server: initial model setup failed\n", stderr);
++        return stopped(1);
+     }
+
+     sd_set_progress_callback(sd_progress_cb, nullptr);
+@@ -620,7 +663,7 @@
+     {
+         // the model is freed before sd_server() returns, as the caller expects
+         std::unique_lock<std::shared_mutex> model(g_model_mutex);
+-        load_model(runtime, slot, nullptr, nullptr);
++        reset_model(runtime, slot);
+     }
+     sd_set_progress_callback(nullptr, nullptr);
+     return stopped(served ? 0 : 1);

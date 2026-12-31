@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PS5SD diagnostics <ps5sd@localhost>
+Date: Thu, 31 Dec 2026 10:35:49 +0300
+Subject: [PATCH] radv/ps5: expose direct spans and a passive deferred list snapshot
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -28,6 +28,35 @@
+
+ static simple_mtx_t radv_ps5_zombie_lock = SIMPLE_MTX_INITIALIZER;
+ static struct util_dynarray radv_ps5_zombies; /* of struct radv_ps5_zombie, under the lock */
++
++/* List membership at one instant, not fence status. Copy values only.
++ * This reader only copies fields. No observer, queue poll, wait, reap or log. */
++void radv_ps5_frag_pending_v1(uint64_t *totals, uint64_t *spans, unsigned capacity);
++
++void
++radv_ps5_frag_pending_v1(uint64_t *totals, uint64_t *spans, unsigned capacity)
++{
++   uint64_t bytes = 0, seen = 0;
++   simple_mtx_lock(&radv_ps5_zombie_lock);
++   const unsigned count = util_dynarray_num_elements(&radv_ps5_zombies, struct radv_ps5_zombie);
++   for (unsigned i = 0; i < count; ++i) {
++      const struct radv_ps5_zombie *z = util_dynarray_element(&radv_ps5_zombies, struct radv_ps5_zombie, i);
++      const struct radv_ps5_memory *m = &z->memory;
++      bytes += m->bytes;
++      const uint32_t n = m->part_count ? m->part_count : (m->physical >= 0 && m->bytes ? 1u : 0u);
++      for (uint32_t j = 0; j < n && seen + j < capacity; ++j) {
++         uint64_t *row = spans + 3 * (seen + j);
++         row[0] = m->part_count ? m->parts[j].physical : m->physical;
++         row[1] = m->part_count ? m->parts[j].bytes : m->bytes;
++         row[2] = z->seq;
++      }
++      seen += n;
++   }
++   simple_mtx_unlock(&radv_ps5_zombie_lock);
++   totals[0] = count;
++   totals[1] = bytes;
++   totals[2] = seen;
++}
+
+ static void
+ radv_ps5_zombie_free(struct radv_ps5_zombie *zombie)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 1e7b085b9574600858ffa2e37247ecde35ea53d0..9bc87e235688e09b21cfd02b5a98011fe54d4f7e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -404,10 +404,46 @@
+    };
+    return true;
+ }
+
++/* Optional statically linked observer. No CPU/VA or tensor pointers escape.
++ * 1 = contiguous, 2 = part, 0 = retiring. Track successful allocs only. */
++typedef void (*radv_ps5_frag_hook_v1)(int64_t, uint64_t, unsigned);
++static radv_ps5_frag_hook_v1 radv_ps5_frag_hook;
++void radv_ps5_frag_install_v1(radv_ps5_frag_hook_v1 hook);
++
++void
++radv_ps5_frag_install_v1(radv_ps5_frag_hook_v1 hook)
++{
++   __atomic_store_n(&radv_ps5_frag_hook, hook, __ATOMIC_RELEASE);
++}
++
++static void
++radv_ps5_frag_note(const struct radv_ps5_memory *m, bool adding)
++{
++   radv_ps5_frag_hook_v1 hook = __atomic_load_n(&radv_ps5_frag_hook, __ATOMIC_ACQUIRE);
++   if (!hook)
++      return;
++   if (m->physical >= 0 && m->bytes)
++      hook(m->physical, m->bytes, adding ? 1u : 0u);
++   for (uint32_t i = 0; i < m->part_count; ++i)
++      hook(m->parts[i].physical, m->parts[i].bytes, adding ? 2u : 0u);
++}
++
++static bool
++radv_ps5_memory_alloc_impl(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out);
++
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
++{
++   const bool ok = radv_ps5_memory_alloc_impl(bytes, alignment, window32, out);
++   if (ok)
++      radv_ps5_frag_note(out, true);
++   return ok;
++}
++
++static bool
++radv_ps5_memory_alloc_impl(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
+    alignment = MAX2(alignment, PS5_KERNEL_DIRECT_ALIGNMENT);
+@@ -524,8 +560,9 @@
+       .granule = granule,
+       .granules = granules,
+       .window_replay = true,
+    };
++   radv_ps5_frag_note(out, true);
+    return true;
+ }
+
+ /* A window buffer is replayed where the kernel agrees to put it: at the
+@@ -604,8 +641,9 @@
+       .physical = physical,
+       .granule = granule,
+       .granules = granules,
+    };
++   radv_ps5_frag_note(out, true);
+    return true;
+ }
+
+ /* ------------------------------------------------------------ sparse ranges */
+@@ -759,8 +797,9 @@
+           at != memory->cpu)
+          fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n",
+                  (void *)memory->cpu);
+       radv_ps5_granules_give(&radv_ps5_window_replay, memory->granule, memory->granules);
++      radv_ps5_frag_note(memory, false);
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
+       *memory = (struct radv_ps5_memory){.physical = -1};
+       return;
+    }
+@@ -768,8 +807,9 @@
+    if (unmapped != 0)
+       fprintf(stderr, "radv/ps5: sceKernelMunmap(%p, %" PRIu64 ") failed: 0x%08x\n", (void *)memory->cpu,
+               memory->bytes, (unsigned)unmapped);
+    radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
++   radv_ps5_frag_note(memory, false);
+    if (memory->physical >= 0)
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
+    for (uint32_t i = 0; i < memory->part_count; i++)
+       sceKernelReleaseDirectMemory(memory->parts[i].physical, memory->parts[i].bytes);

@@ -39,6 +39,7 @@ PS5_PROTOCOL_URL=${PS5_PROTOCOL_URL:-https://github.com/manoma080/ps5-homebrew-d
 PS5_PROTOCOL_REV=${PS5_PROTOCOL_REV:-51dc33243fd8494a2e38b1d0aa96f7d817fc4df4}
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+link_only=${PS5SD_TITLE_LINK_ONLY:-0}
 src="$root/.deps/src"
 vk="$src/PS5_Vulkan"
 mesa="$src/PS5_Mesa"
@@ -94,8 +95,10 @@ fetch_rev "$vk" "$PS5_VULKAN_URL" "$PS5_VULKAN_REV"
 checkout_rev "$vk" "$PS5_VULKAN_REV"
 fetch_rev "$sdk_fork" "$PS5_PAYLOADSDK_URL" "$PS5_PAYLOADSDK_REV"
 checkout_rev "$sdk_fork" "$PS5_PAYLOADSDK_REV"
-fetch_rev "$protocol" "$PS5_PROTOCOL_URL" "$PS5_PROTOCOL_REV"
-checkout_rev "$protocol" "$PS5_PROTOCOL_REV"
+if [[ $link_only != 1 ]]; then
+    fetch_rev "$protocol" "$PS5_PROTOCOL_URL" "$PS5_PROTOCOL_REV"
+    checkout_rev "$protocol" "$PS5_PROTOCOL_REV"
+fi
 fetch_rev "$mesa" "$PS5_MESA_URL" "$PS5_MESA_REV"
 
 # --- PS5_Mesa + patches/mesa -------------------------------------------------
@@ -154,17 +157,21 @@ else
     (cd "$vk" && PS5_MESA_REVISION="$mesa_head" bash tools/build-radv.sh release)
 fi
 
-# The host tool and libc.prx. `make app` also links PS5_Vulkan's own demo title,
-# which may fail at this revision; that does not matter here (checked below).
-if [ -f "$tool" ] && [ -f "$libc" ]; then
-    log "PS5_Vulkan: host tool and libc.prx already built"
-else
-    log "PS5_Vulkan: make app"
-    (cd "$vk" && make app) || echo "setup-deps: 'make app' failed; fine if the outputs below exist" >&2
+required=("$sdk/bin/prospero-lld" "$archive")
+if [[ $link_only != 1 ]]; then
+    required+=("$tool" "$libc")
+    # The host tool and libc.prx. `make app` also links PS5_Vulkan's own demo title,
+    # which may fail at this revision; that does not matter here (checked below).
+    if [ -f "$tool" ] && [ -f "$libc" ]; then
+        log "PS5_Vulkan: host tool and libc.prx already built"
+    else
+        log "PS5_Vulkan: make app"
+        (cd "$vk" && make app) || echo "setup-deps: 'make app' failed; fine if the outputs below exist" >&2
+    fi
 fi
 
 missing=0
-for f in "$sdk/bin/prospero-lld" "$archive" "$tool" "$libc"; do
+for f in "${required[@]}"; do
     if [ -e "$f" ]; then :; else echo "setup-deps: missing $f" >&2; missing=1; fi
 done
 [ "$missing" = 0 ] || die "the build did not produce everything scripts/build-app.sh needs"
@@ -199,7 +206,9 @@ echo "  PS5_Vulkan   $vk @ ${PS5_VULKAN_REV:0:12}"
 echo "  PS5_Mesa     $mesa @ ${mesa_head:0:12} (${PS5_MESA_REV:0:12} + ${#patches[@]} patches)"
 echo "  payload SDK  $sdk"
 echo "  RADV         $archive"
-echo "  host tool    $tool"
-echo "  libc.prx     $libc"
-echo "  protocol     $protocol @ ${PS5_PROTOCOL_REV:0:12}"
+if [[ $link_only != 1 ]]; then
+    echo "  host tool    $tool"
+    echo "  libc.prx     $libc"
+    echo "  protocol     $protocol @ ${PS5_PROTOCOL_REV:0:12}"
+fi
 echo "  ps5-opengl   $glsdk"

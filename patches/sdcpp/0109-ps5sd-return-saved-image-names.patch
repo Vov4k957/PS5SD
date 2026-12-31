@@ -1,0 +1,14 @@
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -384,6 +384,10 @@
+                 {"output_format", job.img_gen.output_format},
+                 {"images", images},
+             };
++            // A page-managed series sends single jobs. Return their own committed names.
++            if (job.repeat_total == 1) {
++                result["result"]["saved"] = job.repeat_saved;
++            }
+         }
+         result["error"] = nullptr;
+     } else if (job.status == AsyncJobStatus::Failed ||

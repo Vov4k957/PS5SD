@@ -25,6 +25,9 @@ namespace perf = ps5sd::perf;
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__PROSPERO__)
+extern "C" void ps5sd_frag_apr_v1(int64_t, uint64_t, bool, bool) noexcept;
+#endif
 extern "C" {
 struct ps5_ampr_cb {
     uint16_t type;
@@ -84,6 +87,9 @@ struct Reader {
             va   = (uint8_t *) addr;
             phys = p;
             size = bytes;
+#if defined(__PROSPERO__)
+            ps5sd_frag_apr_v1(phys, size, true, type == 3);
+#endif
             return true;
         }
 
@@ -93,6 +99,9 @@ struct Reader {
                 va = nullptr;
             }
             if (phys >= 0) {
+#if defined(__PROSPERO__)
+                ps5sd_frag_apr_v1(phys, size, false, false);
+#endif
                 sceKernelReleaseDirectMemory(phys, size);
                 phys = -1;
             }

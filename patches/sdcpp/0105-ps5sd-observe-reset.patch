@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PS5SD diagnostics <ps5sd@localhost>
+Date: Thu, 31 Dec 2026 10:35:49 +0300
+Subject: [PATCH] server: bracket an existing context reset on PS5
+
+diff --git a/examples/server/main.cpp b/examples/server/main.cpp
+--- a/examples/server/main.cpp
++++ b/examples/server/main.cpp
+@@ -26,6 +26,10 @@
+ #include "server_activity.h"
+ #include "server_hooks.h"
+ #include "runtime.h"
++
++#if defined(__PROSPERO__)
++extern "C" void ps5sd_frag_reset_v1(bool post) noexcept;
++#endif
+
+ // PS5SD: SD_SERVER_EMBED_INDEX is the quoted path of a generated header
+ // (scripts/embed-file.sh <index.html> sd_server_index_html) that defines
+@@ -345,7 +349,14 @@
+         std::lock_guard<std::mutex> lock(g_ctx_pointer_mutex);
+         rt.sd_ctx = nullptr;
+     }
++#if defined(__PROSPERO__)
++    const bool replacing = slot.ctx != nullptr;
++    if (replacing) ps5sd_frag_reset_v1(false);
++#endif
+     slot.ctx.reset();
++#if defined(__PROSPERO__)
++    if (replacing) ps5sd_frag_reset_v1(true);
++#endif
+     if (ctx_params == nullptr) {
+         note_model_status(rt);
+         return true;  // --standby: no model

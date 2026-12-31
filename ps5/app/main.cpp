@@ -112,6 +112,8 @@ std::string sd_server_failure_reason(const std::string & fallback);
 
 #include <ps5platform/heap.h>
 #include <ps5platform/kernel.h>
+#include "ps5sd_frag.hpp"
+#include "ps5sd_oom.hpp"
 
 #ifndef PS5SD_NO_DISPLAY
 #include "display.hpp"
@@ -3308,6 +3310,12 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
     if (g_quit_requested || g_switching) {
         return;
     }
+    if (ok == SD_ACTIVITY_PNG_SAVE_FAILED) {
+        set_phase("PNG save failed", first.empty()
+                     ? "Image generated but not saved. Check free space and write access to the output folder."
+                     : "Only part of the batch was saved. Check free space and write access to the output folder.");
+        return;
+    }
     set_phase("Ready", first.empty() ? "image sent" : std::string("saved ") + first);
 }
 
@@ -3341,6 +3349,7 @@ int main(int, char **) {
     }
     if (std::freopen(kLog, "a", stderr) != nullptr) {
         setvbuf(stderr, nullptr, _IONBF, 0);
+        ps5sd::oom::bind(fileno(stderr), ps5sd::perf::state());
     }
     std::printf("ps5sd: version " PS5SD_VERSION ", stable-diffusion.cpp %s (%s)\n", sd_version(), sd_commit());
     std::printf("ps5sd: models on %s (%s)%s, LoRAs on %s (%s)%s\n", stored.models.c_str(), models_dir().c_str(),
@@ -3378,6 +3387,7 @@ int main(int, char **) {
         }
         std::printf("ps5sd: env %s%s\n", line.c_str(), known ? "" : " (ignored)");
     }
+    ps5sd::frag::configure(ps5sd::perf::flag("PS5SD_FRAG_TRACE"));
     ps5sd::perf::configure(process_start);
     const bool start_ok = !ps5sd::chat::configured() ||
                           ps5sd::chat::take_start("/data/PS5SD/chat-start", ps5sd::chat::visit, ::unlink);

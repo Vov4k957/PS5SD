@@ -1,0 +1,14 @@
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -604,6 +604,10 @@
+             return false;
+         }
+         note_repetition_done(manager, job, saved);
++        if (saved.failed > 0) {
++            // The next repetition would replace the only inline copy of unsaved images.
++            break;
++        }
+     }
+
+     return true;

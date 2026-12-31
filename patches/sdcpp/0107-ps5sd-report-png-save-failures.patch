@@ -1,0 +1,349 @@
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -413,6 +413,10 @@
+         }
+     }
+
++    if (job.png_failures) {
++        result["save_error"] = png_save_error(job.png_failures);
++        result["save_error"]["last_failed"] = job.last_png_failures;
++    }
+     // PS5SD: an img_gen job with "repeat" > 1 shows how far it has got.
+     if (job.kind == AsyncJobKind::ImgGen && job.repeat_total > 1) {
+         result["repeat"] = {
+@@ -435,9 +439,11 @@
+ // object (the last 50 are kept) and the done count goes up.
+ static void note_repetition_done(AsyncJobManager& manager,
+                                  AsyncGenerationJob& job,
+-                                 const std::vector<std::string>& saved) {
++                                 const PngSaves& saved) {
+     std::lock_guard<std::mutex> lock(manager.mutex);
+-    for (const std::string& path : saved) {
++    job.png_failures += saved.failed;
++    job.last_png_failures = saved.failed;
++    for (const std::string& path : saved.paths) {
+         job.repeat_saved.push_back(gallery_file_name(path));
+     }
+     if (job.repeat_saved.size() > 50) {
+@@ -541,12 +547,11 @@
+         }
+         ps5sd::perf::Timer save_timer(ps5sd::perf::save_us);
+ #endif
+-        const int num_results                = results.count();
+-        const std::vector<std::string> saved = job.cancel_requested.load() ? std::vector<std::string>()
+-                                                                           : save_output_images(*runtime.svr_params, results, runtime.ctx_params,
+-                                                                                                &job.img_gen.gen_params, job.img_gen.temporary,
+-                                                                                                &job.img_gen.prompt_template);
+-        activity.finish(!job.cancel_requested.load() && num_results > 0, saved_paths(saved));
++        const int num_results = results.count();
++        const auto saved = job.cancel_requested.load() ? PngSaves{}
++            : save_output_images(*runtime.svr_params, results, runtime.ctx_params, &job.img_gen.gen_params,
++                                 job.img_gen.temporary, &job.img_gen.prompt_template);
++        activity.finish(!job.cancel_requested.load() && num_results > 0, saved_paths(saved.paths), saved.failed);
+ #if defined(__PROSPERO__)
+         save_timer.stop();
+ #endif
+diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
+--- a/examples/server/async_jobs.h
++++ b/examples/server/async_jobs.h
+@@ -107,6 +107,8 @@
+     int repeat_done         = 0;
+     bool repeat_random_seed = false;  // the request named no seed >= 0
+     std::vector<std::string> repeat_saved;  // gallery file names, the last 50
++    int png_failures      = 0;  // across repetitions, under the manager mutex
++    int last_png_failures = 0;  // only the last repetition has inline results
+ };
+
+ // PS5SD: the most repetitions one img_gen job may run.
+diff --git a/examples/server/gallery.h b/examples/server/gallery.h
+--- a/examples/server/gallery.h
++++ b/examples/server/gallery.h
+@@ -8,9 +8,19 @@
+ #include "httplib.h"
+ #include "runtime.h"
+
++struct PngSaves {
++    std::vector<std::string> paths;
++    int failed = 0;
++};
++
++inline json png_save_error(int failed) {
++    return {{"code", "png_save_failed"}, {"failed", failed},
++            {"message", "Could not save all PNGs. Check free space and write access to the output folder."}};
++}
++
+ // PS5SD: --output-dir. Saves every generated image there as a PNG
+ // (sd_<date>_<time>_<n>.png) and returns the full paths that were written.
+-// Does nothing, and returns an empty list, when --output-dir is not set.
++// No --output-dir means no attempts and no failures. Thumbnails are optional.
+ // With the request's parameters, each PNG carries them as A1111 does (a tEXt
+ // "parameters" chunk, with sd.cpp's "SDCPP: {json}" at the end). A request
+ // that turned embed_image_metadata off gets a PNG without them, and they go to
+@@ -20,12 +30,12 @@
+ // when it starts). The loaded preset's name (preset_name_now) goes into the
+ // parameters as "Preset: <name>", and into the JSON as "ps5sd": {"preset"}.
+ // A request's prompt_template (PromptTemplate) goes in the same way, in front of "Preset:".
+-std::vector<std::string> save_output_images(const SDSvrParams& svr_params,
+-                                            SDImageVec& images,
+-                                            const SDContextParams* ctx_params    = nullptr,
+-                                            const SDGenerationParams* gen_params = nullptr,
+-                                            bool temporary                       = false,
+-                                            const PromptTemplate* prompt_template = nullptr);
++PngSaves save_output_images(const SDSvrParams& svr_params,
++                            SDImageVec& images,
++                            const SDContextParams* ctx_params    = nullptr,
++                            const SDGenerationParams* gen_params = nullptr,
++                            bool temporary                       = false,
++                            const PromptTemplate* prompt_template = nullptr);
+
+ // PS5SD: a generated video (vid_gen), into --output-dir as
+ // sd_<date>_<time>_<n>.<format> (webm, webp or avi). Returns the full path,
+diff --git a/examples/server/server_activity.h b/examples/server/server_activity.h
+--- a/examples/server/server_activity.h
++++ b/examples/server/server_activity.h
+@@ -84,11 +84,11 @@
+         return !refused_;
+     }
+
+-    void finish(bool ok, const std::string& output_path) {
++    void finish(bool ok, const std::string& output_path, int png_failures = 0) {
+         if (begun_ && !finished_) {
+             finished_ = true;
+             if (ok) {
+-                sd_activity_job_end(1, output_path.c_str());
++                sd_activity_job_end(png_failures ? SD_ACTIVITY_PNG_SAVE_FAILED : 1, output_path.c_str());
+             } else {
+                 const std::string reason = sd_server_failure_reason("");
+                 sd_activity_job_end(0, reason.c_str());
+diff --git a/examples/server/server_hooks.h b/examples/server/server_hooks.h
+--- a/examples/server/server_hooks.h
++++ b/examples/server/server_hooks.h
+@@ -40,7 +40,10 @@
+ // Only called when the request asked for previews (the web UI does).
+ void sd_activity_preview(const uint8_t* rgb, int w, int h);
+
+-// The job ended. ok is 0 or 1. On success (ok 1) output_path lists the images
++// The job ended. A PNG save error still delivers the generated images.
++// Both 1 and SD_ACTIVITY_PNG_SAVE_FAILED list only successfully saved paths.
++enum { SD_ACTIVITY_PNG_SAVE_FAILED = 2 };
++// On success (ok 1) output_path lists the images
+ // saved to --output-dir, one full path a line in the order of the results
+ // (several for a batch; "" when there is no --output-dir or nothing was saved).
+ // On failure (ok 0) it is the reason the job failed, as a person should read
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -735,10 +735,10 @@
+             // PS5SD: the application sees an upscale like a generation (its screen
+             // shows it, and the saved result); failed unless done is set.
+             struct UpscaleActivity {
+-                bool done = false;
++                int done = 0;
+                 std::string saved;
+                 UpscaleActivity(int w, int h, int repeats) { sd_activity_job_begin("upscale", "", w, h, repeats); }
+-                ~UpscaleActivity() { sd_activity_job_end(done ? 1 : 0, done ? saved.c_str() : ""); }
++                ~UpscaleActivity() { sd_activity_job_end(done, done ? saved.c_str() : ""); }
+             } activity(static_cast<int>(input.get().width), static_cast<int>(input.get().height), repeats);
+             UpscalerCtxPtr upscaler_ctx(new_upscaler_ctx(model_path.c_str(),
+                                                          runtime->ctx_params->diffusion_conv_direct,
+@@ -800,12 +800,12 @@
+             {
+                 SDImageVec to_save;
+                 to_save.push_back(current.release());
+-                const std::vector<std::string> saved = save_output_images(*runtime->svr_params, to_save);
+-                for (const std::string& path : saved) {
++                const auto saved = save_output_images(*runtime->svr_params, to_save);
++                for (const std::string& path : saved.paths) {
+                     saved_names.push_back(fs::u8path(path).filename().u8string());
+                 }
+-                activity.saved = saved_paths(saved);
+-                activity.done  = true;
++                activity.saved = saved_paths(saved.paths);
++                activity.done  = saved.failed ? SD_ACTIVITY_PNG_SAVE_FAILED : 1;
+             }
+
+             json out;
+@@ -820,8 +820,16 @@
+             json images            = json::array();
+             // PS5SD: "return_image": false leaves the image out (it is in the
+             // gallery); a 4096 px PNG is tens of MB for a console's browser.
+-            if (body.value("return_image", true)) {
++            const bool failed = activity.done == SD_ACTIVITY_PNG_SAVE_FAILED;
++            if (failed) {
++                out["save_error"] = png_save_error(1);
++            }
++            if (body.value("return_image", true) || (failed && body.value("return_image_on_save_error", false))) {
+                 images.push_back({{"index", 0}, {"b64_json", base64_encode(image_bytes)}});
++            }
++            if (failed && images.empty()) {
++                send_api_error(res, 507, "png_save_failed", "The upscaled PNG could not be saved.");
++                return;
+             }
+             out["images"] = std::move(images);
+             res.set_content(out.dump(), "application/json");
+diff --git a/examples/server/routes_sdapi.cpp b/examples/server/routes_sdapi.cpp
+--- a/examples/server/routes_sdapi.cpp
++++ b/examples/server/routes_sdapi.cpp
+@@ -632,9 +632,8 @@
+                     return;
+                 }
+             }
+-            const std::vector<std::string> saved = save_output_images(*runtime->svr_params, results, runtime->ctx_params,
+-                                                                      &request.gen_params);
+-            activity.finish(!results.empty(), saved_paths(saved));
++            const auto saved = save_output_images(*runtime->svr_params, results, runtime->ctx_params, &request.gen_params);
++            activity.finish(!results.empty(), saved_paths(saved.paths), saved.failed);
+
+             if (results.empty()) {
+                 send_api_error(res, 500, sd_server_failure_code(),
+@@ -645,6 +644,9 @@
+             json out;
+             out["images"]     = json::array();
+             out["parameters"] = j;
++            if (saved.failed) {
++                out["save_error"] = png_save_error(saved.failed);
++            }
+             json jsoninfo     = prepare_info_field(results.generation_info(0));
+
+             for (int i = 0; i < num_results; ++i) {
+diff --git a/examples/server/routes_openai.cpp b/examples/server/routes_openai.cpp
+--- a/examples/server/routes_openai.cpp
++++ b/examples/server/routes_openai.cpp
+@@ -225,6 +225,7 @@
+                                          const char* activity_kind,
+                                          ImgGenJobRequest& request,
+                                          SDImageVec& results,
++                                         int& png_failures,
+                                          std::string& error_message) {
+     sd_img_gen_params_t img_gen_params = request.to_sd_img_gen_params_t();
+     int num_results                    = 0;
+@@ -245,9 +246,9 @@
+             return false;
+         }
+     }
+-    const std::vector<std::string> saved = save_output_images(*runtime.svr_params, results, runtime.ctx_params,
+-                                                              &request.gen_params);
+-    activity.finish(!results.empty(), saved_paths(saved));
++    const auto saved = save_output_images(*runtime.svr_params, results, runtime.ctx_params, &request.gen_params);
++    png_failures = saved.failed;
++    activity.finish(!results.empty(), saved_paths(saved.paths), saved.failed);
+
+     if (results.empty()) {
+         error_message = sd_server_failure_reason("generate_image returned no results");
+@@ -291,7 +292,8 @@
+             LOG_DEBUG("%s\n", request.gen_params.to_string().c_str());
+
+             SDImageVec results;
+-            if (!execute_sync_img_gen_request(*runtime, "openai_generations", request, results, error_message)) {
++            int png_failures = 0;
++            if (!execute_sync_img_gen_request(*runtime, "openai_generations", request, results, png_failures, error_message)) {
+                 send_api_error(res, 500, sd_server_failure_code(), error_message);
+                 return;
+             }
+@@ -300,6 +302,9 @@
+             out["created"]       = static_cast<long long>(std::time(nullptr));
+             out["data"]          = json::array();
+             out["output_format"] = request.output_format;
++            if (png_failures) {
++                out["save_error"] = png_save_error(png_failures);
++            }
+
+             int result_count = results.count();
+
+@@ -359,7 +364,8 @@
+             LOG_DEBUG("%s\n", request.gen_params.to_string().c_str());
+
+             SDImageVec results;
+-            if (!execute_sync_img_gen_request(*runtime, "openai_edits", request, results, error_message)) {
++            int png_failures = 0;
++            if (!execute_sync_img_gen_request(*runtime, "openai_edits", request, results, png_failures, error_message)) {
+                 send_api_error(res, 500, sd_server_failure_code(), error_message);
+                 return;
+             }
+@@ -368,6 +374,9 @@
+             out["created"]       = static_cast<long long>(std::time(nullptr));
+             out["data"]          = json::array();
+             out["output_format"] = request.output_format;
++            if (png_failures) {
++                out["save_error"] = png_save_error(png_failures);
++            }
+
+             int result_count = results.count();
+
+diff --git a/examples/server/events.cpp b/examples/server/events.cpp
+--- a/examples/server/events.cpp
++++ b/examples/server/events.cpp
+@@ -14,6 +14,7 @@
+
+ #include "api_error.h"
+ #include "async_jobs.h"
++#include "gallery.h"
+ #include "runtime.h"
+
+ using json = nlohmann::json;
+@@ -91,6 +92,10 @@
+         {"completed", job.completed_at == 0 ? json(nullptr) : json(job.completed_at / 1000)},
+         {"error", error},
+     };
++    if (job.png_failures) {
++        j["save_error"] = png_save_error(job.png_failures);
++        j["save_error"]["last_failed"] = job.last_png_failures;
++    }
+     if (job.kind == AsyncJobKind::ImgGen && job.repeat_total > 1) {
+         j["saved"] = job.repeat_saved;
+     }
+diff --git a/examples/server/gallery.cpp b/examples/server/gallery.cpp
+--- a/examples/server/gallery.cpp
++++ b/examples/server/gallery.cpp
+@@ -297,13 +297,13 @@
+     return png;
+ }
+
+-std::vector<std::string> save_output_images(const SDSvrParams& svr_params,
+-                                            SDImageVec& images,
+-                                            const SDContextParams* ctx_params,
+-                                            const SDGenerationParams* gen_params,
+-                                            bool temporary,
+-                                            const PromptTemplate* prompt_template) {
+-    std::vector<std::string> saved;
++PngSaves save_output_images(const SDSvrParams& svr_params,
++                            SDImageVec& images,
++                            const SDContextParams* ctx_params,
++                            const SDGenerationParams* gen_params,
++                            bool temporary,
++                            const PromptTemplate* prompt_template) {
++    PngSaves saved;
+     if (svr_params.output_dir.empty()) {
+         return saved;
+     }
+@@ -331,6 +331,7 @@
+                                                                                 image.channel),
+                                                          embed ? parameters : "");
+         if (bytes.empty()) {
++            ++saved.failed;
+             LOG_ERROR("could not encode the image for --output-dir");
+             continue;
+         }
+@@ -341,17 +342,16 @@
+             fs::create_directories(thumbs_dir(dir), ec);
+             write_whole(thumbs_dir(dir) / (name + ".txt"), parameters.data(), parameters.size());
+         }
+-        std::ofstream file(path, std::ios::binary);
+-        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+-        file.close();
+-        if (!file) {
++        // Publish the PNG only after the buffered write and close both succeed.
++        if (!write_whole(path, bytes.data(), bytes.size())) {
++            ++saved.failed;
+             LOG_ERROR("could not write %s", path.u8string().c_str());
+             continue;
+         }
+         if (!write_thumbnail(dir, name, image.data, (int)image.width, (int)image.height, (int)image.channel)) {
+             LOG_WARN("could not write the thumbnail of %s", name.c_str());
+         }
+-        saved.push_back(path.u8string());
++        saved.paths.push_back(path.u8string());
+     }
+     return saved;
+ }

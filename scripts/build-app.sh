@@ -88,9 +88,57 @@ if [ "$display" != 0 ]; then
 fi
 echo "build-app: display: $([ "$display" = 1 ] && echo "ps5-opengl at $glsdk" || echo none)"
 
-for f in "$archive" "$tool" "$vk/runtime/libc.prx" "$sdk/bin/prospero-lld"; do
+link_only=${PS5SD_TITLE_LINK_ONLY:-0}
+verify_title=${PS5SD_VERIFY_TITLE:-0}
+verify_mode=0
+if [[ $link_only == 1 || $verify_title == 1 ]]; then verify_mode=1; fi
+required=("$archive" "$sdk/bin/prospero-lld")
+if [[ $link_only != 1 ]]; then required+=("$tool" "$vk/runtime/libc.prx"); fi
+for f in "${required[@]}"; do
     [ -e "$f" ] || { echo "build-app: missing $f (run scripts/setup-deps.sh)" >&2; exit 2; }
 done
+# A weak reference does not make a pre-0011 driver a link error. Bind the
+# selected release archive to the patch stamp written by setup-deps.sh.
+radv_error() { printf 'build-app: RADV: %s\n' "$1" >&2; exit 2; }
+check_radv_archive() {
+    local mesa="$root/.deps/src/PS5_Mesa" meta="$radv/PROVENANCE.txt"
+    local base=${PS5_MESA_REV:-1ba9874f478657ccf6da72ce55f0260164cc0bd0}
+    local sdk_rev=${PS5_PAYLOADSDK_REV:-b83202be73e930050e00de0f1b4d9ec46c0391bf}
+    local stamp rev sum
+    if [[ ! -s $mesa/.git/ps5sd-patches ]]; then
+        mesa=${PS5_MESA_FORK:-$vk/../PS5_Mesa}
+    fi
+    [[ -s $mesa/.git/ps5sd-patches && -s $meta && -s $archive && -s $sdk/.ps5-sdk-revision ]] ||
+        radv_error "missing Mesa stamp, SDK revision, release archive or provenance"
+    stamp=$({ echo "$base"; cat "$root"/patches/mesa/*.patch; } | sha256sum)
+    rev=$(git -C "$mesa" rev-parse --verify HEAD) || radv_error "cannot read Mesa HEAD"
+    [[ $(<"$mesa/.git/ps5sd-patches") == "${stamp%% *} $rev" ]] ||
+        radv_error "stale Mesa patch set or checkout"
+    [[ $(sed -n 's/^revision: //p' "$meta") == "$rev" &&
+       $(sed -n 's/^assertions: //p' "$meta") == off &&
+       $(<"$sdk/.ps5-sdk-revision") == "$sdk_rev" &&
+       $(sed -n 's/^sdk: //p' "$meta") == "$sdk_rev" ]] ||
+        radv_error "wrong release, patched Mesa revision or SDK"
+    sum=$(sha256sum < "$archive")
+    [[ $(sed -n 's/^archive sha256: //p' "$meta") == "${sum%% *}" ]] ||
+        radv_error "archive digest mismatch: $archive"
+}
+
+# The archive supplies global functions. --exclude-libs=ALL can make them
+# local in the unstripped PIE, so read its full symbol table, not .dynsym.
+check_radv_hooks() {
+    "$sdk/bin/llvm-nm" --defined-only "$1" | awk -v type="$2" -v file="${1##*/}" -v report="$verify_mode" '
+        NF >= 3 && $(NF-1) ~ type {
+            if (report==1 && $NF ~ /^radv_ps5_frag_(install|pending)_v1$/) print file, $(NF-1), $NF
+            if ($NF == "radv_ps5_frag_install_v1") install++
+            if ($NF == "radv_ps5_frag_pending_v1") pending++
+        }
+        END { exit !(install == 1 && pending == 1) }
+    ' || radv_error "missing or ambiguous 0011 hook definitions in $1"
+}
+check_radv_archive
+check_radv_hooks "$archive" '^T$'
+
 export PS5_PAYLOAD_SDK="$sdk" PS5_VULKAN_ROOT="$vk"
 mkdir -p "$out"
 # mbedTLS for the model downloader's HTTPS (scripts/build-mbedtls.sh; skipped
@@ -182,21 +230,23 @@ apply_series "$sd" stable-diffusion.cpp "$root"/patches/sdcpp/*.patch
 apply_series "$ftpsrv" ftpsrv "$root"/patches/ftpsrv/*.patch
 shopt -u nullglob
 
-# ---- ftpsrv, PS5SD's copy ------------------------------------------------------
-# A payload the title sends to elfldr when no ftpsrv answers (connect_ftp_writer
-# in ps5/app/ftp_writer.hpp): payloads write to /data at full speed, the title
-# does not after 1.4 GB. patches/ftpsrv puts it on 127.0.0.1:2122 only.
-ftpsrv_elf="$out/ftpsrv/ps5sd-ftpsrv.elf"
-mkdir -p "$out/ftpsrv"
-make -C "$ftpsrv" -f Makefile.ps5 PS5_PAYLOAD_SDK="$sdk" ELF="$ftpsrv_elf" > "$out/ftpsrv.build.log" 2>&1 ||
-    { tail -30 "$out/ftpsrv.build.log" >&2; exit 1; }
+if [[ $link_only != 1 ]]; then
+    # ---- ftpsrv, PS5SD's copy ------------------------------------------------------
+    # A payload the title sends to elfldr when no ftpsrv answers (connect_ftp_writer
+    # in ps5/app/ftp_writer.hpp): payloads write to /data at full speed, the title
+    # does not after 1.4 GB. patches/ftpsrv puts it on 127.0.0.1:2122 only.
+    ftpsrv_elf="$out/ftpsrv/ps5sd-ftpsrv.elf"
+    mkdir -p "$out/ftpsrv"
+    make -C "$ftpsrv" -f Makefile.ps5 PS5_PAYLOAD_SDK="$sdk" ELF="$ftpsrv_elf" > "$out/ftpsrv.build.log" 2>&1 ||
+        { tail -30 "$out/ftpsrv.build.log" >&2; exit 1; }
 
-# ---- ps5sd-fan, the fan modes ------------------------------------------------
-# A payload too (a title may not open /dev/icc_fan): ps5/fan/main.c. console_stats.hpp sends it.
-fan_elf="$out/fan/ps5sd-fan.elf"
-mkdir -p "$out/fan"
-make -C "$root/ps5/fan" PS5_PAYLOAD_SDK="$sdk" ELF="$fan_elf" > "$out/fan.build.log" 2>&1 ||
-    { tail -30 "$out/fan.build.log" >&2; exit 1; }
+    # ---- ps5sd-fan, the fan modes ------------------------------------------------
+    # A payload too (a title may not open /dev/icc_fan): ps5/fan/main.c. console_stats.hpp sends it.
+    fan_elf="$out/fan/ps5sd-fan.elf"
+    mkdir -p "$out/fan"
+    make -C "$root/ps5/fan" PS5_PAYLOAD_SDK="$sdk" ELF="$fan_elf" > "$out/fan.build.log" 2>&1 ||
+        { tail -30 "$out/fan.build.log" >&2; exit 1; }
+fi
 
 # ---- stable-diffusion.cpp and ggml, as static libraries -----------------------
 flags="-I$headers/include -I$root/ps5"
@@ -394,6 +444,22 @@ for l in mbedtls mbedx509 mbedcrypto everest p256m; do
 done
 [ "$display" = 1 ] && local_archives+=("$obj/libps5sd_kit.a" "$out/gl/libps5sd_gl.a")
 sdk_stubs=("$sdk"/target/lib/*.so)
+# A second driver can also come from the recursive *.a search above.
+check_radv_inputs() {
+    local prev= count=0
+    while (($#)); do
+        case ${1##*/} in
+            libvulkan_radeon.ps5.a|libvulkan_radeon.a)
+                [[ $prev == --whole-archive && $1 == "$archive" && ${2-} == --no-whole-archive ]] ||
+                    radv_error "unexpected RADV input in link recipe: $1"
+                ((++count)) ;;
+        esac
+        prev=$1
+        shift
+    done
+    [[ $count == 1 ]] || radv_error "link recipe must select one verified RADV archive"
+}
+check_radv_inputs "${local_archives[@]}" --end-group "${radv_link_inputs[@]}"
 
 # ---- missing symbols report --------------------------------------------------------
 # Names the link inputs reference (U, not weak) that nothing defines: not an
@@ -439,6 +505,27 @@ missing_symbols_report
     "${stubs[@]}" \
     "${radv_link_inputs[@]}" \
     --as-needed "${sdk_stubs[@]}"
+check_radv_hooks "$out/llvm-pie.elf" '^[Tt]$'
+if [[ $link_only == 1 || $verify_title == 1 ]]; then
+    # Validate the unstripped PIE before conversion or signing.
+    elf="$out/llvm-pie.elf"
+    LC_ALL=C readelf -h "$elf" | awk '
+        $1=="Class:"   && $2=="ELF64"  { bits=1; print }
+        $1=="Type:"    && $2=="DYN"    { pie=1; print }
+        $1=="Machine:" && /X86-64/     { cpu=1; print }
+        END { exit !(bits && pie && cpu) }
+    ' || radv_error "expected an x86-64 ELF64 PIE"
+    "$sdk/bin/llvm-nm" -u "$obj/main.o" | awk '
+        NF>=2 && $(NF-1)=="w" && $NF ~ /^radv_ps5_frag_(install|pending)_v1$/ {
+            print "main.o", $(NF-1), $NF
+            seen[$NF]++
+        }
+        END { exit !(seen["radv_ps5_frag_install_v1"]==1 && seen["radv_ps5_frag_pending_v1"]==1) }
+    ' || radv_error "expected both weak 0011 references in main.o"
+    sha256sum "$archive" "$elf"
+    echo "PS5SD_TITLE_LINK_OK"
+    if [[ $link_only == 1 ]]; then exit 0; fi
+fi
 
 # Imports that only libScePosixForWebKit or libkernel_sys define among the SDK's
 # stubs: those modules give a title nothing, so each is a call through NULL at

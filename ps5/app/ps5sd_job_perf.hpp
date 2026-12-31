@@ -56,6 +56,7 @@ struct JobReport {
             idle = started - ready;
         }
         begin_trace(sequence);
+        s.image_stage.store(name(waiting), std::memory_order_release);
     }
 
     template<class Params>
@@ -113,6 +114,7 @@ struct JobReport {
                 break;
             }
         }
+        state().image_stage.store(stage ? name(phase) : nullptr, std::memory_order_release);
     }
 
     void finish() {

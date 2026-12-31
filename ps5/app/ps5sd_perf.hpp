@@ -96,6 +96,8 @@ struct State {
     int level = 0;
     uint64_t boot = 0;
     std::atomic<uint64_t> discover{0}, load{0}, ready{0}, sequence{0};
+    // Published only by the active image job. Points to a static label.
+    std::atomic<const char*> image_stage{nullptr};
     std::atomic<uint64_t> counts[count]{};
     std::atomic<uint64_t> pool_min{UINT64_MAX}, largest_min{UINT64_MAX}, heap_high{0};
     std::atomic<uint64_t> available_min{UINT64_MAX}, runtime_high{0};
@@ -144,12 +146,15 @@ inline void extreme(std::atomic<uint64_t>& target, uint64_t value, bool minimum)
            !target.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
 }
 
+inline void record_memory(State& s, uint64_t total, uint64_t largest, uint64_t heap) noexcept {
+    extreme(s.pool_min, total, true);
+    extreme(s.largest_min, largest, true);
+    extreme(s.heap_high, heap, false);
+    s.counts[memory_samples].fetch_add(1, std::memory_order_relaxed);
+}
+
 inline void memory(uint64_t total, uint64_t largest, uint64_t heap) {
-    if (!enabled()) return;
-    extreme(state().pool_min, total, true);
-    extreme(state().largest_min, largest, true);
-    extreme(state().heap_high, heap, false);
-    add(memory_samples);
+    if (enabled()) record_memory(state(), total, largest, heap);
 }
 
 inline void capacity(uint64_t available, uint64_t runtime) {
@@ -160,6 +165,7 @@ inline void capacity(uint64_t available, uint64_t runtime) {
 
 inline void reset() {
     auto& s = state();
+    s.image_stage.store(nullptr, std::memory_order_release);
     for (auto& c : s.counts) c.store(0, std::memory_order_relaxed);
     s.pool_min = UINT64_MAX;
     s.largest_min = UINT64_MAX;
